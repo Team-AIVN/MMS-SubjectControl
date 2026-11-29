@@ -30,6 +30,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -323,9 +324,15 @@ type authenticatedAgent struct {
 	key *ecdsa.PrivateKey
 }
 
-// openAuthenticatedAgentConnection connects an Agent over TLS with an MCP-style client certificate,
-// so the Edge Router treats it as authenticated. With mrn "" the Agent connects anonymously.
-func openAuthenticatedAgentConnection(t *testing.T, mrn string) *authenticatedAgent {
+// testEdgeRouter is one Edge Router that any number of Agents can connect to over TLS.
+type testEdgeRouter struct {
+	*testAgentConnection // state shared by every Agent; conn is unset
+	server               *httptest.Server
+	caCert               *x509.Certificate
+	caKey                *ecdsa.PrivateKey
+}
+
+func newTestEdgeRouter(t *testing.T, store persistence.Store) *testEdgeRouter {
 	t.Helper()
 
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -338,6 +345,32 @@ func openAuthenticatedAgentConnection(t *testing.T, mrn string) *authenticatedAg
 	require.NoError(t, err)
 	caCert, err := x509.ParseCertificate(caDER)
 	require.NoError(t, err)
+
+	serverCtx, cancel := context.WithCancel(context.Background())
+	ioCtx, ioCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	state := &testAgentConnection{
+		ctx: ioCtx, receive: make(chan *mmtp.MmtpMessage, 16), subs: make(map[string]*Subscription), subMu: &sync.RWMutex{},
+		agents: make(map[string]*Agent), agentsMu: &sync.RWMutex{}, mrnToAgent: make(map[string]*Agent),
+		mrnToAgentMu: &sync.RWMutex{}, store: store,
+	}
+	wg := &sync.WaitGroup{}
+	server := httptest.NewUnstartedServer(handleHttpConnection(state.receive, state.subs, state.subMu, state.agents, state.agentsMu,
+		state.mrnToAgent, state.mrnToAgentMu, serverCtx, wg, state.store))
+	clientCAs := x509.NewCertPool()
+	clientCAs.AddCert(caCert)
+	server.TLS = &tls.Config{ClientAuth: tls.VerifyClientCertIfGiven, ClientCAs: clientCAs}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	t.Cleanup(ioCancel)
+	t.Cleanup(cancel)
+	return &testEdgeRouter{testAgentConnection: state, server: server, caCert: caCert, caKey: caKey}
+}
+
+// connect connects an Agent with an MCP-style client certificate, so the Edge Router treats it as
+// authenticated. With mrn "" the Agent connects anonymously.
+func (er *testEdgeRouter) connect(t *testing.T, mrn string) *authenticatedAgent {
+	t.Helper()
+
 	agentKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	agentTemplate := &x509.Certificate{
@@ -347,33 +380,16 @@ func openAuthenticatedAgentConnection(t *testing.T, mrn string) *authenticatedAg
 		}},
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
-	agentDER, err := x509.CreateCertificate(rand.Reader, agentTemplate, caCert, &agentKey.PublicKey, caKey)
+	agentDER, err := x509.CreateCertificate(rand.Reader, agentTemplate, er.caCert, &agentKey.PublicKey, er.caKey)
 	require.NoError(t, err)
 
-	serverCtx, cancel := context.WithCancel(context.Background())
-	ioCtx, ioCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	conn := &testAgentConnection{
-		ctx: ioCtx, receive: make(chan *mmtp.MmtpMessage, 4), subs: make(map[string]*Subscription), subMu: &sync.RWMutex{},
-		agents: make(map[string]*Agent), agentsMu: &sync.RWMutex{}, mrnToAgent: make(map[string]*Agent),
-		mrnToAgentMu: &sync.RWMutex{}, store: persistence.NewMemoryStore(),
-	}
-	wg := &sync.WaitGroup{}
-	server := httptest.NewUnstartedServer(handleHttpConnection(conn.receive, conn.subs, conn.subMu, conn.agents, conn.agentsMu,
-		conn.mrnToAgent, conn.mrnToAgentMu, serverCtx, wg, conn.store))
-	clientCAs := x509.NewCertPool()
-	clientCAs.AddCert(caCert)
-	server.TLS = &tls.Config{ClientAuth: tls.VerifyClientCertIfGiven, ClientCAs: clientCAs}
-	server.StartTLS()
-	t.Cleanup(server.Close)
-	t.Cleanup(ioCancel)
-	t.Cleanup(cancel)
-
-	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport := er.server.Client().Transport.(*http.Transport).Clone()
 	if mrn != "" {
 		transport.TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{agentDER}, PrivateKey: agentKey}}
 	}
 	t.Cleanup(transport.CloseIdleConnections)
-	conn.conn, _, err = websocket.Dial(ioCtx, "wss"+strings.TrimPrefix(server.URL, "https"),
+	conn := *er.testAgentConnection
+	conn.conn, _, err = websocket.Dial(conn.ctx, "wss"+strings.TrimPrefix(er.server.URL, "https"),
 		&websocket.DialOptions{HTTPClient: &http.Client{Transport: transport}})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.conn.Close(websocket.StatusNormalClosure, "test complete") })
@@ -382,9 +398,15 @@ func openAuthenticatedAgentConnection(t *testing.T, mrn string) *authenticatedAg
 	if mrn != "" {
 		connect.GetProtocolMessage().GetConnectMessage().OwnMrn = &mrn
 	}
-	a := &authenticatedAgent{testAgentConnection: conn, mrn: mrn, key: agentKey}
+	a := &authenticatedAgent{testAgentConnection: &conn, mrn: mrn, key: agentKey}
 	require.Equal(t, mmtp.ResponseEnum_GOOD, a.request(t, connect))
 	return a
+}
+
+// openAuthenticatedAgentConnection connects one Agent to an Edge Router of its own.
+func openAuthenticatedAgentConnection(t *testing.T, mrn string) *authenticatedAgent {
+	t.Helper()
+	return newTestEdgeRouter(t, persistence.NewMemoryStore()).connect(t, mrn)
 }
 
 // request sends a message and returns GOOD or ERROR from the Edge Router's response to it.
@@ -747,4 +769,90 @@ func TestRevokedPermissionEndsAnExistingSubscription(t *testing.T) {
 
 	// Subscribing anew is refused as well, and the connection is still usable.
 	require.Equal(t, mmtp.ResponseEnum_ERROR, agent.request(t, newSubscribeMessage(testSubject)))
+}
+
+// inbox asks for every message waiting for the Agent and returns who sent each one.
+func (a *authenticatedAgent) inbox(t *testing.T) []string {
+	t.Helper()
+	receive := &mmtp.MmtpMessage{
+		MsgType: mmtp.MsgType_PROTOCOL_MESSAGE,
+		Uuid:    uuid.NewString(),
+		Body: &mmtp.MmtpMessage_ProtocolMessage{ProtocolMessage: &mmtp.ProtocolMessage{
+			ProtocolMsgType: mmtp.ProtocolMessageType_RECEIVE_MESSAGE,
+			Body:            &mmtp.ProtocolMessage_ReceiveMessage{ReceiveMessage: &mmtp.Receive{}},
+		}},
+	}
+	require.NoError(t, rw.WriteMessage(a.ctx, a.conn, receive))
+	response, _, err := rw.ReadMessage(a.ctx, a.conn)
+	require.NoError(t, err)
+	require.Equal(t, receive.GetUuid(), response.GetResponseMessage().GetResponseToUuid())
+	var senders []string
+	for _, content := range response.GetResponseMessage().GetMessageContent() {
+		senders = append(senders, content.GetMsg().GetHeader().GetSender())
+	}
+	return senders
+}
+
+// A chat room is a subject named by the room's MRN. Every device in the room subscribes to it and
+// publishes to it; the Edge Router hands each message to every other device in the room, and subject
+// control keeps everyone else out.
+func TestDevicesChatThroughTheirRoomMRN(t *testing.T) {
+	const (
+		room     = "urn:mrn:mcp:vessel:idp1:org1:ship1"
+		outsider = "urn:mrn:mcp:device:idp1:org2:stranger"
+	)
+	devices := []string{
+		"urn:mrn:mcp:device:idp1:org1:ship1-bridge",
+		"urn:mrn:mcp:device:idp1:org1:ship1-engine",
+		"urn:mrn:mcp:device:idp1:org1:ship1-tablet",
+	}
+	fake := newFakeSubjectControl(t)
+	fake.set(func(f *fakeSubjectControl) {
+		f.decisionBody = `{"decision":"ALLOW"}`
+		f.denied = map[string]bool{outsider: true}
+	})
+	useSubjectControl(t, fake)
+	store, err := persistence.Open(filepath.Join(t.TempDir(), "edgerouter.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	er := newTestEdgeRouter(t, store)
+
+	members := make([]*authenticatedAgent, 0, len(devices))
+	for _, mrn := range devices {
+		device := er.connect(t, mrn)
+		require.Equal(t, mmtp.ResponseEnum_GOOD, device.request(t, newSubscribeMessage(room)))
+		members = append(members, device)
+	}
+	forwarded := er.forwardedAll()
+	require.Len(t, forwarded, 1, "the room is subscribed at the Router once, not once per device")
+	require.Equal(t, room, forwarded[0].GetProtocolMessage().GetSubscribeMessage().GetSubject())
+
+	stranger := er.connect(t, outsider)
+	require.Equal(t, mmtp.ResponseEnum_ERROR, stranger.request(t, newSubscribeMessage(room)))
+	require.Equal(t, mmtp.ResponseEnum_ERROR, stranger.request(t, stranger.sendMessage(t, room)))
+
+	for _, device := range members {
+		require.Equal(t, mmtp.ResponseEnum_GOOD, device.request(t, device.sendMessage(t, room)))
+	}
+	require.Len(t, er.forwardedAll(), len(members), "every chat message also goes to the Router for other Edge Routers")
+
+	for i, device := range members {
+		others := append(append([]string(nil), devices[:i]...), devices[i+1:]...)
+		require.ElementsMatch(t, others, device.inbox(t), "%s gets the others' messages, not its own", device.mrn)
+		require.Empty(t, device.inbox(t), "a received message is not delivered again")
+	}
+	require.Empty(t, stranger.inbox(t))
+}
+
+// forwardedAll drains every message the Edge Router passed on towards the Router.
+func (c *testAgentConnection) forwardedAll() []*mmtp.MmtpMessage {
+	var all []*mmtp.MmtpMessage
+	for {
+		select {
+		case msg := <-c.receive:
+			all = append(all, msg)
+		default:
+			return all
+		}
+	}
 }
