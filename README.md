@@ -125,9 +125,9 @@ Things to know:
   TLS certificate is verified against `-tlsca` (or the system CA store).
 * The Agent MRN is sent in lowercase, because the edgerouter lowercases it when the Agent connects.
 * A subscribe permission means the Agent may *be* subscribed, not only that it may subscribe. After every allowlist
-  refresh (every `max-age`, ten minutes by default) the edgerouter asks about each existing subject subscription again
-  and drops the ones the service denies. A revoked or expired permission therefore stops delivery within that interval.
-  An Agent that resumes its session with a reconnect token is asked about right away.
+  refresh (every `max-age`, five minutes when the service names none) the edgerouter asks about each existing subject
+  subscription again and drops the ones the service denies. A revoked or expired permission therefore stops delivery
+  within that interval. An Agent that resumes its session with a reconnect token is asked about right away.
   Only an explicit `DENY` drops a subscription; while the service gives no answer, existing subscriptions stay.
 * An Agent is not told that its subscription was dropped, as MMTP has no message for it.
 * Subscriptions made anonymously before subject control was switched on are dropped at the first check.

@@ -59,7 +59,7 @@ const (
 	// allowlistRetry is how soon a failed allowlist request is tried again.
 	allowlistRetry = 30 * time.Second
 	// defaultAllowlistMaxAge is used when the response carries no usable max-age.
-	defaultAllowlistMaxAge = 10 * time.Minute
+	defaultAllowlistMaxAge = 5 * time.Minute
 )
 
 // subjectCtl is nil when subject control is off, which leaves every Agent request as it was.
