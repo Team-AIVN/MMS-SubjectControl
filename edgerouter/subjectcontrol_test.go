@@ -26,6 +26,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -821,6 +822,36 @@ func TestResumedSessionLosesRevokedSubscriptions(t *testing.T) {
 			require.Empty(t, first.inbox(t), "nor the connection that was open all along, as it is the same session")
 		})
 	}
+}
+
+// An Agent that sends Disconnect has ended its session, even if it goes away without finishing the
+// websocket close handshake: nothing is left to resume, and nothing is queued for it any more.
+func TestDisconnectEndsTheSessionWhenTheWebsocketDoesNotCloseCleanly(t *testing.T) {
+	store, err := persistence.Open(filepath.Join(t.TempDir(), "edgerouter.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	er := newTestEdgeRouter(t, store)
+	agent := er.connect(t, testAgentMrn)
+	require.Equal(t, mmtp.ResponseEnum_GOOD, agent.request(t, newSubscribeMessage(testSubject)))
+
+	disconnect := &mmtp.MmtpMessage{
+		MsgType: mmtp.MsgType_PROTOCOL_MESSAGE,
+		Uuid:    uuid.NewString(),
+		Body: &mmtp.MmtpMessage_ProtocolMessage{ProtocolMessage: &mmtp.ProtocolMessage{
+			ProtocolMsgType: mmtp.ProtocolMessageType_DISCONNECT_MESSAGE,
+			Body:            &mmtp.ProtocolMessage_DisconnectMessage{DisconnectMessage: &mmtp.Disconnect{}},
+		}},
+	}
+	require.Equal(t, mmtp.ResponseEnum_GOOD, agent.request(t, disconnect))
+	require.NoError(t, agent.conn.CloseNow(), "the Agent is gone before the close handshake")
+
+	require.Eventually(t, func() bool {
+		_, err := store.SessionByToken(context.Background(), persistence.SessionKindAgent, agent.reconnectToken)
+		return errors.Is(err, persistence.ErrNotFound)
+	}, 10*time.Second, 50*time.Millisecond, "the session and its reconnect token are gone")
+	er.subMu.RLock()
+	defer er.subMu.RUnlock()
+	require.Empty(t, er.subs, "and so is its subscription")
 }
 
 // inbox asks for every message waiting for the Agent and returns who sent each one.

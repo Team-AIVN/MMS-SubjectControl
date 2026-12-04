@@ -748,8 +748,13 @@ func handleHttpConnection(outgoingChannel chan<- *mmtp.MmtpMessage, subs map[str
 							log.Info("Disconnect")
 							if err = agent.HandleDisconnect(mmtpMessage, request, c); err != nil {
 								log.Error("Failed handling Disconnect message:", err)
-							} else {
-								//Success, remove agent from edgerouter's map of agents and list of reconnect tokens
+							}
+							// The session ends once the Agent has asked for it, whether or not the answer got through
+							// and the websocket closed cleanly. Upstream MMS ends it only when both worked, and its
+							// history does not say whether keeping the session otherwise was meant. Kept, it leaves
+							// subscriptions and a valid reconnect token behind for an Agent that said it was leaving.
+							if protoMessage.GetDisconnectMessage() != nil {
+								//Remove agent from edgerouter's map of agents and list of reconnect tokens
 								unsubscribeSubjects := make([]string, 0, len(agent.Interests)+1)
 								subMu.Lock()
 								for _, interest := range agent.Interests {
