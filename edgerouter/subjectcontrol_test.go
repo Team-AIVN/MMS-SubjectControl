@@ -320,8 +320,9 @@ func TestRunRefusesSubjectControlWithoutClientCertificate(t *testing.T) {
 
 type authenticatedAgent struct {
 	*testAgentConnection
-	mrn string
-	key *ecdsa.PrivateKey
+	mrn            string
+	key            *ecdsa.PrivateKey
+	reconnectToken string // what the Edge Router handed out on Connect
 }
 
 // testEdgeRouter is one Edge Router that any number of Agents can connect to over TLS.
@@ -370,6 +371,12 @@ func newTestEdgeRouter(t *testing.T, store persistence.Store) *testEdgeRouter {
 // authenticated. With mrn "" the Agent connects anonymously.
 func (er *testEdgeRouter) connect(t *testing.T, mrn string) *authenticatedAgent {
 	t.Helper()
+	return er.resume(t, mrn, "")
+}
+
+// resume connects like connect, presenting a reconnect token to pick up an earlier session.
+func (er *testEdgeRouter) resume(t *testing.T, mrn, reconnectToken string) *authenticatedAgent {
+	t.Helper()
 
 	agentKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -398,9 +405,15 @@ func (er *testEdgeRouter) connect(t *testing.T, mrn string) *authenticatedAgent 
 	if mrn != "" {
 		connect.GetProtocolMessage().GetConnectMessage().OwnMrn = &mrn
 	}
-	a := &authenticatedAgent{testAgentConnection: &conn, mrn: mrn, key: agentKey}
-	require.Equal(t, mmtp.ResponseEnum_GOOD, a.request(t, connect))
-	return a
+	if reconnectToken != "" {
+		connect.GetProtocolMessage().GetConnectMessage().ReconnectToken = &reconnectToken
+	}
+	require.NoError(t, rw.WriteMessage(conn.ctx, conn.conn, connect))
+	response, _, err := rw.ReadMessage(conn.ctx, conn.conn)
+	require.NoError(t, err)
+	require.Equal(t, mmtp.ResponseEnum_GOOD, response.GetResponseMessage().GetResponse())
+	return &authenticatedAgent{testAgentConnection: &conn, mrn: mrn, key: agentKey,
+		reconnectToken: response.GetResponseMessage().GetReconnectToken()}
 }
 
 // openAuthenticatedAgentConnection connects one Agent to an Edge Router of its own.
@@ -769,6 +782,45 @@ func TestRevokedPermissionEndsAnExistingSubscription(t *testing.T) {
 
 	// Subscribing anew is refused as well, and the connection is still usable.
 	require.Equal(t, mmtp.ResponseEnum_ERROR, agent.request(t, newSubscribeMessage(testSubject)))
+}
+
+// A session resumed with a reconnect token comes back with its subscriptions. The ones revoked in the
+// meantime must not come back with it, or the Agent would be refused a new subscription and still
+// receive on the old one until the next allowlist refresh.
+func TestResumedSessionLosesRevokedSubscriptions(t *testing.T) {
+	const publisher = "urn:mrn:mcp:entity:idp1:org1:publisher"
+	for name, tc := range map[string]struct {
+		change func(*fakeSubjectControl)
+		kept   bool
+	}{
+		"denied": {func(f *fakeSubjectControl) { f.denied = map[string]bool{testAgentMrn: true} }, false},
+		// An outage of the service must not unsubscribe whoever reconnects during it.
+		"no answer": {func(f *fakeSubjectControl) { f.decisionStatus = http.StatusServiceUnavailable }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeSubjectControl(t)
+			fake.set(func(f *fakeSubjectControl) { f.decisionBody = `{"decision":"ALLOW"}` })
+			useSubjectControl(t, fake)
+			er := newTestEdgeRouter(t, persistence.NewMemoryStore())
+			first := er.connect(t, testAgentMrn)
+			require.Equal(t, mmtp.ResponseEnum_GOOD, first.request(t, newSubscribeMessage(testSubject)))
+
+			fake.set(tc.change)
+			resumed := er.resume(t, testAgentMrn, first.reconnectToken)
+
+			held, err := er.store.Subscriptions(context.Background(), er.mrnToAgent[testAgentMrn].ID)
+			require.NoError(t, err)
+			if tc.kept {
+				require.Equal(t, []string{testSubject}, held)
+				return
+			}
+			require.Empty(t, held)
+			other := er.connect(t, publisher)
+			require.Equal(t, mmtp.ResponseEnum_GOOD, other.request(t, other.sendMessage(t, testSubject)))
+			require.Empty(t, resumed.inbox(t), "nothing published after the revocation reaches the resumed session")
+			require.Empty(t, first.inbox(t), "nor the connection that was open all along, as it is the same session")
+		})
+	}
 }
 
 // inbox asks for every message waiting for the Agent and returns who sent each one.

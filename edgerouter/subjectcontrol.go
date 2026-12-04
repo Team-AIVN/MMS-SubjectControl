@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/maritimeconnectivity/MMS/mmtp"
+	"github.com/maritimeconnectivity/MMS/persistence"
 )
 
 // Subject control asks an external service whether an Agent may publish or subscribe to a subject.
@@ -40,8 +42,8 @@ import (
 //     Subscribe. Only a 200 answer saying ALLOW lets the request through; a denial, an error and
 //     an unreachable service all refuse it.
 //
-// Existing subscriptions are asked about again after every allowlist refresh, and dropped when the
-// service says DENY.
+// Existing subscriptions are asked about again after every allowlist refresh and whenever an Agent
+// resumes its session with a reconnect token, and dropped when the service says DENY.
 //
 // The Agent only ever sees the standard MMTP GOOD or ERROR response.
 
@@ -265,21 +267,10 @@ func (er *EdgeRouter) recheckSubscriptions(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		// A subscription without an MRN was made anonymously, before subject control was switched on.
-		if s.agent.Mrn != "" {
-			if sc.onAllowlist(s.subject, actionSubscribe) {
-				continue
-			}
-			decision, err := sc.decision(ctx, s.agent.Mrn, s.subject, actionSubscribe)
-			if err != nil {
-				log.Warn("Could not recheck a subscription, keeping it:", err)
-				continue
-			}
-			if decision != decisionDeny {
-				continue
-			}
+		if !sc.revoked(ctx, s.agent.Mrn, s.subject) {
+			continue
 		}
-		if err := er.dropSubscription(ctx, s.agent, s.subject); err != nil {
+		if err := dropSubscription(ctx, er.store, er.subMu, er.subscriptions, er.outgoingChannel, s.agent, s.subject); err != nil {
 			log.Error("Could not drop a subscription that is no longer allowed:", err)
 			continue
 		}
@@ -290,25 +281,66 @@ func (er *EdgeRouter) recheckSubscriptions(ctx context.Context) {
 	}
 }
 
+// revoked reports whether the service refuses a subscription that is already held. Only an explicit
+// DENY counts: no answer keeps the subscription, so an outage of the service does not unsubscribe everyone.
+func (sc *subjectControl) revoked(ctx context.Context, mrn, subject string) bool {
+	// A subscription without an MRN was made anonymously, before subject control was switched on.
+	if mrn == "" {
+		return true
+	}
+	if sc.onAllowlist(subject, actionSubscribe) {
+		return false
+	}
+	decision, err := sc.decision(ctx, mrn, subject, actionSubscribe)
+	if err != nil {
+		log.Warn("Could not recheck a subscription, keeping it:", err)
+		return false
+	}
+	return decision == decisionDeny
+}
+
+// dropRevokedSubscriptions rechecks the subscriptions of one Agent that resumes its session, so that a
+// reconnect does not carry a revoked subscription on until the next allowlist refresh.
+func dropRevokedSubscriptions(ctx context.Context, store persistence.Store, subMu *sync.RWMutex, subs map[string]*Subscription, outgoingChannel chan<- *mmtp.MmtpMessage, agent *Agent) {
+	sc := subjectCtl
+	if sc == nil {
+		return
+	}
+	// Asked of the store, as Interests belong to the goroutine serving the Agent's other connection, if any.
+	subjects, err := store.Subscriptions(ctx, agent.ID)
+	if err != nil {
+		log.Error("Could not list the subscriptions of a resumed session, keeping them:", err)
+		return
+	}
+	for _, subject := range subjects {
+		if !sc.revoked(ctx, agent.Mrn, subject) {
+			continue
+		}
+		if err = dropSubscription(ctx, store, subMu, subs, outgoingChannel, agent, subject); err != nil {
+			log.Error("Could not drop a subscription that is no longer allowed:", err)
+		}
+	}
+}
+
 // dropSubscription removes one Agent's subscription to a subject, and the Edge Router's own
 // subscription at the Router when that was the last Agent. The Agent's Interests are left alone:
 // they belong to the goroutine serving its connection and are only used to clean up on disconnect.
-func (er *EdgeRouter) dropSubscription(ctx context.Context, agent *Agent, subject string) error {
-	if err := er.store.Unsubscribe(ctx, agent.ID, subject); err != nil {
+func dropSubscription(ctx context.Context, store persistence.Store, subMu *sync.RWMutex, subs map[string]*Subscription, outgoingChannel chan<- *mmtp.MmtpMessage, agent *Agent, subject string) error {
+	if err := store.Unsubscribe(ctx, agent.ID, subject); err != nil {
 		return err
 	}
 	unsubscribeUpstream := false
-	er.subMu.Lock()
-	if sub := er.subscriptions[subject]; sub != nil {
+	subMu.Lock()
+	if sub := subs[subject]; sub != nil {
 		sub.DeleteSubscriber(agent)
 		if len(sub.SnapshotSubscribers()) == 0 {
-			delete(er.subscriptions, subject)
+			delete(subs, subject)
 			unsubscribeUpstream = true
 		}
 	}
-	er.subMu.Unlock()
+	subMu.Unlock()
 	if unsubscribeUpstream {
-		er.outgoingChannel <- newUpstreamSubscription(subject, false)
+		outgoingChannel <- newUpstreamSubscription(subject, false)
 	}
 	return nil
 }

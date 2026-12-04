@@ -595,6 +595,7 @@ func handleHttpConnection(outgoingChannel chan<- *mmtp.MmtpMessage, subs map[str
 		if ok {
 			agent = savedAgent
 			agent.authenticated = authenticated
+			dropRevokedSubscriptions(request.Context(), store, subMu, subs, outgoingChannel, agent)
 		} else {
 			if agentMrn != "" {
 				mrnToAgentMu.RLock()
