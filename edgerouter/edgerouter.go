@@ -1615,8 +1615,9 @@ func runWithStderr(args []string, stderr io.Writer) error {
 
 	if *subjectControlURL != "" {
 		subjectCtl = newSubjectControl(*subjectControlURL, httpClient)
+		subjectCtl.recheck = er.recheckSubscriptions
 		wg.Add(1)
-		go subjectCtl.keepAllowlistFresh(ctx, wg, er.recheckSubscriptions)
+		go subjectCtl.run(ctx, wg)
 		log.Info("Subject control is on", "url", *subjectControlURL)
 	}
 

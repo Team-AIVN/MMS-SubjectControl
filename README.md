@@ -94,8 +94,8 @@ restrictions on the allowed operations.
 * `db` Path to the local SQLite persistence database. Defaults to `edgerouter.db`. Set to an empty string to disable
   persistence.
 
-* `subject-control` Base URL (https) of a subject control service. When set, the edgerouter asks the service whether an
-  Agent may publish or subscribe to a subject. See [Subject control](#subject-control). Not set by default.
+* `subject-control` Base URL (https) of a subject control service. When set, the edgerouter keeps a WebSocket open to
+  the service and asks it whether an Agent may publish or subscribe to a subject. See [Subject control](#subject-control). Not set by default.
 
 #### Subject control
 
@@ -108,30 +108,42 @@ With `-subject-control https://<host>:<port>`:
   error and an unreachable service all refuse the request. The Agent receives the standard MMTP `ERROR` response.
 * Agents that connect without authenticating cannot subscribe to subjects.
 * Directly addressed messages (to recipient MRNs) and direct-message subscriptions are not affected.
-* The edgerouter keeps the service's allowlist of subject patterns in memory and refreshes it in the background.
-  A subject on the allowlist needs no request to the service. The last list received stays in use while the service is
-  unreachable, for as long as the service's `Cache-Control` allows (`max-age` + `stale-if-error`).
+* The edgerouter keeps one WebSocket open to the service and holds the service's allowlist of subject patterns in
+  memory. A subject on the allowlist needs no request to the service. The last list received stays in use while the
+  service is unreachable, for as long as the service said it may (`stale_if_error_sec`).
 
-The edgerouter calls two endpoints of the service, authenticating with its own MCP certificate (`-client-cert`):
+The edgerouter connects to `wss://<host>:<port>/v1/stream`, authenticating with its own MCP certificate
+(`-client-cert`), and exchanges JSON text messages on that connection:
 
-* `GET /v1/decision?mrn=<agent MRN>&subject=<subject>&action=PUB|SUB` &rarr; `200 {"decision":"ALLOW"}` lets the request
-  through. Anything else refuses it.
-* `GET /v1/allowlist` &rarr; `200 {"entries":[{"pattern":"<RE2 regular expression>","actions":["PUB","SUB"]}]}` with
-  `ETag` and `Cache-Control`. A pattern must match the whole subject.
+| Direction | Message | Meaning |
+|---|---|---|
+| edgerouter &rarr; service | `{"type":"decision","id":7,"mrn":"<agent MRN>","subject":"<subject>","action":"PUB"}` | Asks for a decision. `action` is `PUB` or `SUB`. |
+| service &rarr; edgerouter | `{"type":"decision","id":7,"decision":"ALLOW","ttl_ms":60000}` | Only `ALLOW` lets the request through. `ttl_ms` is how long the permission still lasts. |
+| service &rarr; edgerouter | `{"type":"decision","id":7,"error":"..."}` | No answer could be given. The request is refused. |
+| service &rarr; edgerouter | `{"type":"allowlist","entries":[{"pattern":"<RE2 regular expression>","actions":["PUB","SUB"]}],"stale_if_error_sec":86400}` | The whole allowlist. Sent when the connection opens and whenever it may have changed. A pattern must match the whole subject. |
+| service &rarr; edgerouter | `{"type":"permission","mrn":"<agent MRN>","subject":"<subject>"}` | The permission of this pair changed. |
 
 Things to know:
 
 * `-subject-control` requires `-client-cert` and `-client-cert-key`, and cannot be combined with `-i`. The service's
-  TLS certificate is verified against `-tlsca` (or the system CA store).
+  TLS certificate is verified against `-tlsca` (or the system CA store). The value stays an `https://` base URL.
+* The service has to offer `/v1/stream`. Against a service without it the edgerouter never connects and refuses every
+  subject request.
+* Nothing is asked at regular intervals. A lost connection is dialled again after one second, then after twice as long each
+  time, up to 30 seconds. While there is no connection every decision is refused; only allowlisted subjects pass.
 * The Agent MRN is sent in lowercase, because the edgerouter lowercases it when the Agent connects.
-* A subscribe permission means the Agent may *be* subscribed, not only that it may subscribe. After every allowlist
-  refresh (every `max-age`, five minutes when the service names none) the edgerouter asks about each existing subject
-  subscription again and drops the ones the service denies. A revoked or expired permission therefore stops delivery
-  within that interval. An Agent that resumes its session with a reconnect token is asked about right away.
-  Only an explicit `DENY` drops a subscription; while the service gives no answer, existing subscriptions stay.
+* A subscribe permission means the Agent may *be* subscribed, not only that it may subscribe. The edgerouter asks about
+  an existing subject subscription again, and drops it when the service denies it:
+  * right away when the service says that the permission changed (`permission`),
+  * when the permission that allowed it runs out (`ttl_ms`),
+  * every subscription after each `allowlist` message, which includes every new connection,
+  * and when an Agent resumes its session with a reconnect token.
+
+  Only an explicit `DENY` drops a subscription; while the service gives no answer, existing subscriptions stay, and
+  the edgerouter asks again 30 seconds later.
 * An Agent is not told that its subscription was dropped, as MMTP has no message for it.
 * Subscriptions made anonymously before subject control was switched on are dropped at the first check.
-* The number of decision requests per refresh grows with the number of subscriptions that are not on the allowlist.
+* After each `allowlist` message, one decision is asked per subscription that is not on the allowlist.
 
 #### Usage example
 
