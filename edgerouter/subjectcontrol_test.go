@@ -58,6 +58,7 @@ type fakeSubjectControl struct {
 	decisionError string          // when set, the answer is this error and no decision
 	ttlMs         int64           // sent along with the answer
 	silent        bool            // decision requests get no answer at all
+	changeFirst   bool            // each answer is preceded by a permission message for the pair asked about
 	decisions     []string        // "mrn subject action" of every decision asked
 	denied        map[string]bool // MRNs that get DENY whatever decision says
 
@@ -102,8 +103,11 @@ func newFakeSubjectControl(t *testing.T) *fakeSubjectControl {
 			} else if f.denied[req.MRN] {
 				answer.Decision = decisionDeny
 			}
-			silent := f.silent
+			silent, changeFirst := f.silent, f.changeFirst
 			f.mu.Unlock()
+			if changeFirst {
+				_ = wsjson.Write(context.Background(), c, streamMessage{Type: "permission", MRN: req.MRN, Subject: req.Subject})
+			}
 			if !silent {
 				_ = wsjson.Write(context.Background(), c, answer)
 			}
@@ -250,6 +254,80 @@ func TestDecisionRefusesWhenTheServiceIsSlow(t *testing.T) {
 	require.False(t, sc.allows(ctx, knownAgent, "s", actionPublish))
 	require.Less(t, time.Since(start), 2*time.Second)
 	require.Empty(t, sc.pending, "a request that was given up is not kept")
+}
+
+// An ALLOW is used again without asking for as long as the service said, and no longer than until
+// the service says anything that could make it wrong.
+func TestAnAllowIsRememberedUntilSomethingChanges(t *testing.T) {
+	fake := newFakeSubjectControl(t)
+	fake.set(func(f *fakeSubjectControl) { f.decision, f.ttlMs = decisionAllow, 60_000 })
+	var clock atomic.Int64 // seconds added to the wall clock
+	sc := newSubjectControl(fake.server.URL, fake.server.Client())
+	sc.now = func() time.Time { return time.Now().Add(time.Duration(clock.Load()) * time.Second) }
+	fake.connect(sc)
+
+	ctx, mrn := context.Background(), knownAgent.Mrn
+	publish := func() bool { return sc.allows(ctx, knownAgent, "s", actionPublish) }
+	forgotten := func() bool { return !sc.remembered(mrn, "s") }
+	asked := func() int { return len(fake.asked()) }
+
+	require.True(t, publish())
+	require.True(t, publish())
+	require.Equal(t, 1, asked(), "the second time needs no request")
+	require.True(t, sc.allows(ctx, knownAgent, "another subject", actionPublish))
+	require.Equal(t, 2, asked(), "another subject is another question")
+
+	// Subscribing asks every time, remembered or not: its answer starts the timer that asks about
+	// the subscription again.
+	require.True(t, sc.allows(ctx, knownAgent, "s", actionSubscribe))
+	require.True(t, sc.allows(ctx, knownAgent, "s", actionSubscribe))
+	require.Equal(t, 4, asked())
+
+	// A recheck of an existing subscription asks even though the answer is remembered: it is what
+	// finds out about a change nobody announced.
+	require.False(t, sc.revoked(ctx, mrn, "s"))
+	require.Equal(t, 5, asked())
+
+	// The time the service named is over, for everything remembered so far.
+	clock.Store(61)
+	require.True(t, publish())
+	require.True(t, sc.allows(ctx, knownAgent, "another subject", actionPublish))
+	require.Equal(t, 7, asked())
+
+	// The service says the pair's permission changed.
+	fake.changed(mrn, "s")
+	require.Eventually(t, forgotten, 5*time.Second, time.Millisecond)
+	require.True(t, sc.remembered(mrn, "another subject"), "other pairs stay")
+	require.True(t, publish())
+	require.Equal(t, 8, asked())
+
+	// An allowlist message: the service may have missed a change, so nothing is kept.
+	fake.push()
+	require.Eventually(t, forgotten, 5*time.Second, time.Millisecond)
+	require.False(t, sc.remembered(mrn, "another subject"))
+
+	// A DENY is never remembered: a grant must work at once.
+	fake.set(func(f *fakeSubjectControl) { f.decision = decisionDeny })
+	require.False(t, publish())
+	require.False(t, publish())
+	require.Equal(t, 10, asked())
+
+	// The permission changes while the question is on its way, and the change arrives first. The
+	// answer may be older than the change: it is used this once and not remembered.
+	fake.set(func(f *fakeSubjectControl) { f.decision, f.changeFirst = decisionAllow, true })
+	require.True(t, publish())
+	require.True(t, forgotten())
+	require.True(t, publish())
+	require.Equal(t, 12, asked())
+	fake.set(func(f *fakeSubjectControl) { f.changeFirst = false })
+	require.True(t, publish())
+	require.False(t, forgotten())
+
+	// Without a connection a revocation could not be heard, so nothing remembered is used.
+	fake.down()
+	require.Eventually(t, func() bool { return !sc.connected() }, 5*time.Second, time.Millisecond)
+	require.True(t, forgotten())
+	require.False(t, publish())
 }
 
 func TestAnonymousAgentIsRefusedWithoutAsking(t *testing.T) {

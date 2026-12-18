@@ -41,7 +41,7 @@ import (
 // client certificate) and exchanges JSON text messages on it:
 //
 //	Edge Router -> service   {"type":"decision","id":7,"mrn":"…","subject":"…","action":"SUB"}
-//	service -> Edge Router   {"type":"decision","id":7,"decision":"ALLOW","ttl_ms":60000}
+//	service -> Edge Router   {"type":"decision","id":7,"decision":"ALLOW","ttl_ms":3600000}
 //	                         {"type":"decision","id":7,"error":"…"}
 //	                         {"type":"allowlist","entries":[…],"stale_if_error_sec":86400}
 //	                         {"type":"permission","mrn":"…","subject":"…"}
@@ -50,11 +50,16 @@ import (
 //     opens and whenever it may have changed, and is kept in memory, so these subjects need no request.
 //   - decision: asked for every other subject-cast Send and subject Subscribe. Only an ALLOW answer
 //     lets the request through; a denial, an error, no answer in time and no connection all refuse it.
+//     An ALLOW to publish is remembered for the ttl_ms the service names, so the same Agent
+//     publishing to the same subject again needs no request. It is forgotten as soon as the service
+//     says that the pair's permission changed, with every allowlist message, and when the
+//     connection is lost. A Subscribe always asks: its answer is what starts the timer below.
 //
-// Nothing is asked at regular intervals. Existing subscriptions are asked about again when the
-// service says so: all of them after every allowlist message (the service also sends one when it
+// Changes are pushed, so asking again is only a safety net. Existing subscriptions are asked about
+// again when the service says so: all of them after every allowlist message (the service also sends one when it
 // may have missed a change), one MRN's subscription to one subject after a permission message, and
-// one when the permission that allowed it runs out. An Agent that resumes its session with a
+// one when the ttl_ms of the answer that allowed it is over (at the latest when its permission
+// ends, and otherwise once per the service's upper limit, an hour by default). An Agent that resumes its session with a
 // reconnect token is asked about as well. A subscription is dropped when the service says DENY;
 // a recheck that gets no answer keeps it and is tried again after recheckRetry.
 //
@@ -73,6 +78,8 @@ const (
 	reconnectMax = 30 * time.Second
 	// streamReadLimit has to hold the whole allowlist in one message.
 	streamReadLimit = 16 << 20
+	// maxRemembered is how many ALLOW answers are kept before all of them are forgotten.
+	maxRemembered = 100_000
 )
 
 // Variables so that tests need not wait.
@@ -106,7 +113,7 @@ type streamMessage struct {
 	Subject  string `json:"subject,omitempty"`
 	Action   string `json:"action,omitempty"`
 	Decision string `json:"decision,omitempty"`
-	TTLMs    int64  `json:"ttl_ms,omitempty"` // with ALLOW: how long the permission still lasts
+	TTLMs    int64  `json:"ttl_ms,omitempty"` // with ALLOW: how long it may be used without asking again
 	Error    string `json:"error,omitempty"`
 
 	Entries []struct {
@@ -114,6 +121,15 @@ type streamMessage struct {
 		Actions []string `json:"actions"`
 	} `json:"entries,omitempty"`
 	StaleIfErrorSec int `json:"stale_if_error_sec,omitempty"`
+}
+
+// asked is a decision request that has not been answered yet.
+type asked struct {
+	mrn, subject, action string
+	answer               chan streamMessage
+	// outdated is set when a change for the pair, or an allowlist message, arrives before the
+	// answer does: the answer may have been made before that change, so it is used once and not remembered.
+	outdated bool
 }
 
 type subjectControl struct {
@@ -124,6 +140,7 @@ type subjectControl struct {
 	// them when both are empty. It is set before run and may be nil.
 	recheck  func(ctx context.Context, mrn, subject string)
 	rechecks sync.WaitGroup // the rechecks a message started; run ends only after them
+	expiring sync.Mutex     // rechecks started by timers go one at a time, however many are due at once
 
 	mu         sync.RWMutex
 	entries    []allowEntry
@@ -132,14 +149,15 @@ type subjectControl struct {
 	validUntil time.Time     // when not live: the kept allowlist must not be used after this
 	conn       *websocket.Conn
 	nextID     uint64
-	pending    map[uint64]chan streamMessage // decisions asked and not yet answered
-	expiry     map[[2]string]*time.Timer     // per (MRN, subject): when its subscribe permission runs out
+	pending    map[uint64]*asked         // decisions asked and not yet answered
+	allowed    map[[2]string]time.Time   // ALLOW answers to publish by (MRN, subject): usable until then
+	expiry     map[[2]string]*time.Timer // per (MRN, subject): when its subscription is asked about again
 }
 
 func newSubjectControl(baseURL string, client *http.Client) *subjectControl {
 	return &subjectControl{
 		url: strings.TrimSuffix(baseURL, "/") + "/v1/stream", client: client, now: time.Now,
-		pending: map[uint64]chan streamMessage{}, expiry: map[[2]string]*time.Timer{},
+		pending: map[uint64]*asked{}, allowed: map[[2]string]time.Time{}, expiry: map[[2]string]*time.Timer{},
 	}
 }
 
@@ -152,10 +170,21 @@ func (sc *subjectControl) allows(ctx context.Context, agent *Agent, subject, act
 	if !agent.authenticated || agent.Mrn == "" {
 		return false
 	}
-	if sc.onAllowlist(subject, action) {
+	if sc.onAllowlist(subject, action) || action == actionPublish && sc.remembered(agent.Mrn, subject) {
 		return true
 	}
 	return sc.decide(ctx, agent.Mrn, subject, action)
+}
+
+// remembered reports whether the service allowed the MRN to publish to the subject before and the
+// answer is still usable. Subscribing never uses it: the answer to a Subscribe is what arms the
+// timer that asks about the subscription again, and a recheck is what finds out about a change
+// the service did not announce.
+func (sc *subjectControl) remembered(mrn, subject string) bool {
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	until, ok := sc.allowed[[2]string{mrn, subject}]
+	return ok && sc.now().Before(until)
 }
 
 // onAllowlist reports whether a kept, still usable allowlist entry covers the subject and action.
@@ -194,7 +223,7 @@ func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action str
 	sc.nextID++
 	id := sc.nextID
 	if conn != nil {
-		sc.pending[id] = answer
+		sc.pending[id] = &asked{mrn: mrn, subject: subject, action: action, answer: answer}
 	}
 	sc.mu.Unlock()
 	if conn == nil {
@@ -223,7 +252,7 @@ func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action str
 			return "", errors.New(m.Error)
 		}
 		if action == actionSubscribe && m.Decision == decisionAllow && m.TTLMs > 0 {
-			sc.recheckAfter(mrn, subject, time.Duration(min(m.TTLMs, math.MaxInt64/int64(time.Millisecond)))*time.Millisecond)
+			sc.recheckAfter(mrn, subject, ttl(m))
 		}
 		return m.Decision, nil
 	case <-ctx.Done():
@@ -231,8 +260,54 @@ func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action str
 	}
 }
 
-// recheckAfter asks about the MRN's subscription to the subject again later: once its permission
-// has run out, as the service sends no message for that, or after a recheck that got no answer.
+// ttl is how long the service said an ALLOW may be used.
+func ttl(m streamMessage) time.Duration {
+	return time.Duration(min(m.TTLMs, math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
+}
+
+// answered handles a decision message: it hands the answer to whoever asked, and remembers an
+// ALLOW to publish. This runs in the loop that reads the connection, and so does forget. That keeps the two
+// in the order the service sent them: a change that came first marks the request, and a change
+// that comes later removes what is remembered here.
+func (sc *subjectControl) answered(m streamMessage) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	q := sc.pending[m.ID]
+	if q == nil {
+		return // given up, or never asked
+	}
+	if q.action == actionPublish && !q.outdated && m.Error == "" && m.Decision == decisionAllow && m.TTLMs > 0 {
+		// ponytail: forgets everything when full, which only costs requests. Evict the oldest when that shows.
+		if len(sc.allowed) >= maxRemembered {
+			clear(sc.allowed)
+		}
+		sc.allowed[[2]string{q.mrn, q.subject}] = sc.now().Add(ttl(m))
+	}
+	select {
+	case q.answer <- m:
+	default: // a second answer to the same request
+	}
+}
+
+// forget drops what is remembered about a pair whose permission changed, or about every pair when
+// both are empty. Answers still on their way may predate the change, so they will not be remembered.
+// The caller holds sc.mu.
+func (sc *subjectControl) forget(mrn, subject string) {
+	if mrn == "" && subject == "" {
+		clear(sc.allowed)
+	} else {
+		delete(sc.allowed, [2]string{mrn, subject})
+	}
+	for _, q := range sc.pending {
+		if mrn == "" && subject == "" || q.mrn == mrn && q.subject == subject {
+			q.outdated = true
+		}
+	}
+}
+
+// recheckAfter asks about the MRN's subscription to the subject again later: when the ttl_ms of
+// the answer that allowed it is over, which is at the latest when its permission ends, as the
+// service sends no message for that, or after a recheck that got no answer.
 // There is one timer per pair: a later call replaces it, and it removes itself when it fires. If
 // the subscription is gone by then nothing happens.
 // ponytail: a timer outlives an unsubscribe and stays until its permission ends. Stop it on
@@ -252,6 +327,8 @@ func (sc *subjectControl) recheckAfter(mrn, subject string, after time.Duration)
 		}
 		sc.mu.Unlock()
 		if sc.recheck != nil {
+			sc.expiring.Lock()
+			defer sc.expiring.Unlock()
 			sc.recheck(context.Background(), mrn, subject)
 		}
 	})
@@ -334,23 +411,20 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 				sc.rechecks.Go(func() { sc.recheck(ctx, "", "") })
 			}
 		case "permission":
+			sc.mu.Lock()
+			sc.forget(m.MRN, m.Subject)
+			sc.mu.Unlock()
 			if sc.recheck != nil {
 				sc.rechecks.Go(func() { sc.recheck(ctx, m.MRN, m.Subject) })
 			}
 		case "decision":
-			sc.mu.Lock()
-			if answer := sc.pending[m.ID]; answer != nil {
-				select {
-				case answer <- m:
-				default: // a second answer to the same request
-				}
-			}
-			sc.mu.Unlock()
+			sc.answered(m)
 		}
 	}
 }
 
-// setAllowlist replaces the kept list with the one the service sent.
+// setAllowlist replaces the kept list with the one the service sent. The service also sends one
+// when it may have missed a change, so every remembered ALLOW is forgotten with it.
 func (sc *subjectControl) setAllowlist(m streamMessage) {
 	entries := make([]allowEntry, 0, len(m.Entries))
 	for _, e := range m.Entries {
@@ -368,18 +442,21 @@ func (sc *subjectControl) setAllowlist(m streamMessage) {
 	sc.mu.Lock()
 	sc.entries, sc.live = entries, true
 	sc.stale = time.Duration(max(m.StaleIfErrorSec, 0)) * time.Second
+	sc.forget("", "")
 	sc.mu.Unlock()
 	log.Infof("Subject control allowlist updated, %d entries", len(entries))
 }
 
-// disconnected is the end of a connection: decisions still waiting get no answer, and the
-// allowlist stays in use for as long as the service allowed when it sent it.
+// disconnected is the end of a connection: decisions still waiting get no answer, every remembered
+// ALLOW is forgotten, as a revocation could no longer be heard, and the allowlist stays in use for
+// as long as the service allowed when it sent it.
 func (sc *subjectControl) disconnected() {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	sc.conn = nil
-	for id, answer := range sc.pending {
-		close(answer)
+	sc.forget("", "")
+	for id, q := range sc.pending {
+		close(q.answer)
 		delete(sc.pending, id)
 	}
 	if sc.live {
