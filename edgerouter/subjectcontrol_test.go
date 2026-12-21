@@ -404,8 +404,10 @@ func TestAllowlistFollowsTheConnection(t *testing.T) {
 	require.False(t, sc.onAllowlist("open", actionSubscribe))
 	require.True(t, sc.onAllowlist("other", actionPublish))
 
-	// A permission change asks about that pair only.
+	// A permission change asks about that pair only: at once, and once more a little later for a
+	// subscription that was being let in while the change was announced.
 	fake.changed("urn:mrn:a", "s")
+	require.Equal(t, [2]string{"urn:mrn:a", "s"}, <-rechecks)
 	require.Equal(t, [2]string{"urn:mrn:a", "s"}, <-rechecks)
 
 	// Pings do not disturb the connection: a new one would have asked about every subscription.
@@ -910,6 +912,38 @@ func TestPushedChangesEndSubscriptions(t *testing.T) {
 	require.Eventually(t, subscribers(0), 5*time.Second, time.Millisecond)
 	requireUpstreamUnsubscribe(t, er, testSubject)
 	require.Empty(t, subjectCtl.expiry, "the timer removed itself")
+}
+
+// A permission is revoked while a Subscribe is being let in: the answer is from before the change,
+// and the change is announced before the subscription exists, so the recheck it starts finds
+// nothing. The subscription must still be asked about soon, not when the answer's ttl_ms is over.
+func TestSubscriptionLetInDuringAChangeIsAskedAboutAgain(t *testing.T) {
+	const alice = "urn:mrn:mcp:entity:idp1:org1:alice"
+	er, _ := heldSubscriptions(t, testSubject)
+	fake := newFakeSubjectControl(t)
+	fake.set(func(f *fakeSubjectControl) { f.decision, f.changeFirst, f.ttlMs = decisionAllow, true, 3_600_000 })
+	subjectCtl = newSubjectControl(fake.server.URL, fake.server.Client())
+	subjectCtl.recheck = er.recheckSubscriptions
+	// Long enough for the lines below to make the subscription before the Edge Router asks again.
+	old := recheckRetry
+	recheckRetry = 500 * time.Millisecond
+	t.Cleanup(func() { subjectCtl, recheckRetry = nil, old })
+	fake.connect(subjectCtl)
+
+	agent := &Agent{agentUuid: uuid.NewString(), authenticated: true}
+	agent.ID, agent.Mrn = agent.agentUuid, alice
+	require.True(t, subjectCtl.allows(context.Background(), agent, testSubject, actionSubscribe))
+	fake.set(func(f *fakeSubjectControl) { f.changeFirst, f.denied = false, map[string]bool{alice: true} })
+	require.NoError(t, er.store.UpsertSession(context.Background(), persistence.Session{ID: agent.ID, Kind: persistence.SessionKindAgent, MRN: alice}, uuid.NewString()))
+	require.NoError(t, er.store.Subscribe(context.Background(), agent.ID, testSubject))
+	er.subMu.Lock()
+	sub := NewSubscription(testSubject)
+	er.subscriptions[testSubject] = sub
+	sub.AddSubscriber(agent)
+	er.subMu.Unlock()
+	require.Equal(t, 1, er.subscribers(testSubject))
+
+	require.Eventually(t, func() bool { return er.subscribers(testSubject) == 0 }, 5*time.Second, time.Millisecond)
 }
 
 // A revoked permission ends a real subscription: the Agent subscribed over a connection, and after

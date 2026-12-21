@@ -130,18 +130,19 @@ Things to know:
 * The service has to offer `/v1/stream`. Against a service without it the edgerouter never connects and refuses every
   subject request.
 * An `ALLOW` to publish is remembered for its `ttl_ms`, so an Agent that keeps publishing to the same subject is asked
-  about once and not for every message. A Subscribe always asks. The service decides how long that is (an hour by default, less when the permission
+  about once and not for every message. A Subscribe always asks. The service decides how long that is (a day by default, less when the permission
   ends sooner). It is forgotten earlier when the service says that the pair's permission changed, with every
   `allowlist` message, and when the connection is lost. A `DENY` is never remembered. A connection that died silently
   is noticed within about 33 seconds (a ping every 30, three seconds to answer); until then what is remembered is used.
 * Changes are pushed, so asking again is only a safety net: each subscription that is not on the allowlist is asked
-  about once per `ttl_ms`, an hour by default. A lost connection is dialled again after one second, then after twice as long each
+  about once per `ttl_ms`, a day by default. A lost connection is dialled again after one second, then after twice as long each
   time, up to 30 seconds. While there is no connection every decision is refused; only allowlisted subjects pass.
 * The Agent MRN is sent in lowercase, because the edgerouter lowercases it when the Agent connects.
 * A subscribe permission means the Agent may *be* subscribed, not only that it may subscribe. The edgerouter asks about
   an existing subject subscription again, and drops it when the service denies it:
-  * right away when the service says that the permission changed (`permission`),
-  * when the `ttl_ms` of the answer that allowed it is over, which is when its permission ends or after an hour,
+  * right away when the service says that the permission changed (`permission`), and once more 30 seconds later, which
+    catches a subscription that was being let in while the change was announced,
+  * when the `ttl_ms` of the answer that allowed it is over, which is when its permission ends or after a day,
     whichever comes first,
   * every subscription after each `allowlist` message, which includes every new connection,
   * and when an Agent resumes its session with a reconnect token.

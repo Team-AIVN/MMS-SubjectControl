@@ -56,10 +56,10 @@ import (
 //     connection is lost. A Subscribe always asks: its answer is what starts the timer below.
 //
 // Changes are pushed, so asking again is only a safety net. Existing subscriptions are asked about
-// again when the service says so: all of them after every allowlist message (the service also sends one when it
-// may have missed a change), one MRN's subscription to one subject after a permission message, and
+// again when the service says so: all of them after every allowlist message, one MRN's
+// subscription to one subject after a permission message, and
 // one when the ttl_ms of the answer that allowed it is over (at the latest when its permission
-// ends, and otherwise once per the service's upper limit, an hour by default). An Agent that resumes its session with a
+// ends, and otherwise once per the service's upper limit, a day by default). An Agent that resumes its session with a
 // reconnect token is asked about as well. A subscription is dropped when the service says DENY;
 // a recheck that gets no answer keeps it and is tried again after recheckRetry.
 //
@@ -149,15 +149,15 @@ type subjectControl struct {
 	validUntil time.Time     // when not live: the kept allowlist must not be used after this
 	conn       *websocket.Conn
 	nextID     uint64
-	pending    map[uint64]*asked         // decisions asked and not yet answered
-	allowed    map[[2]string]time.Time   // ALLOW answers to publish by (MRN, subject): usable until then
-	expiry     map[[2]string]*time.Timer // per (MRN, subject): when its subscription is asked about again
+	pending    map[uint64]*asked           // decisions asked and not yet answered
+	allowed    map[[2]string]time.Time     // ALLOW answers to publish by (MRN, subject): usable until then
+	expiry     map[[2]string]*recheckTimer // per (MRN, subject): when its subscription is asked about again
 }
 
 func newSubjectControl(baseURL string, client *http.Client) *subjectControl {
 	return &subjectControl{
 		url: strings.TrimSuffix(baseURL, "/") + "/v1/stream", client: client, now: time.Now,
-		pending: map[uint64]*asked{}, allowed: map[[2]string]time.Time{}, expiry: map[[2]string]*time.Timer{},
+		pending: map[uint64]*asked{}, allowed: map[[2]string]time.Time{}, expiry: map[[2]string]*recheckTimer{},
 	}
 }
 
@@ -308,19 +308,24 @@ func (sc *subjectControl) forget(mrn, subject string) {
 // recheckAfter asks about the MRN's subscription to the subject again later: when the ttl_ms of
 // the answer that allowed it is over, which is at the latest when its permission ends, as the
 // service sends no message for that, or after a recheck that got no answer.
-// There is one timer per pair: a later call replaces it, and it removes itself when it fires. If
-// the subscription is gone by then nothing happens.
+// There is one timer per pair, and it removes itself when it fires. Of two calls the one that is
+// due sooner wins: asking early costs one request, and its answer sets the next timer. If the
+// subscription is gone by then nothing happens.
 // ponytail: a timer outlives an unsubscribe and stays until its permission ends. Stop it on
 // unsubscribe and disconnect when long permissions for many pairs make the map large.
 func (sc *subjectControl) recheckAfter(mrn, subject string, after time.Duration) {
 	key := [2]string{mrn, subject}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	at := time.Now().Add(after)
 	if old := sc.expiry[key]; old != nil {
-		old.Stop()
+		if !old.at.After(at) {
+			return
+		}
+		old.timer.Stop()
 	}
-	var timer *time.Timer
-	timer = time.AfterFunc(after, func() {
+	timer := &recheckTimer{at: at}
+	timer.timer = time.AfterFunc(after, func() {
 		sc.mu.Lock()
 		if sc.expiry[key] == timer {
 			delete(sc.expiry, key)
@@ -333,6 +338,12 @@ func (sc *subjectControl) recheckAfter(mrn, subject string, after time.Duration)
 		}
 	})
 	sc.expiry[key] = timer
+}
+
+// recheckTimer is a pending recheck and when it is due.
+type recheckTimer struct {
+	timer *time.Timer
+	at    time.Time
 }
 
 // run keeps the connection to the service open until ctx ends.
@@ -417,14 +428,18 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 			if sc.recheck != nil {
 				sc.rechecks.Go(func() { sc.recheck(ctx, m.MRN, m.Subject) })
 			}
+			// And once more a little later. A Subscribe that is being let in right now on an answer
+			// from before this change is not a subscription yet, so the recheck above cannot see it,
+			// and its own timer would only ask when the answer's ttl_ms is over.
+			sc.recheckAfter(m.MRN, m.Subject, recheckRetry)
 		case "decision":
 			sc.answered(m)
 		}
 	}
 }
 
-// setAllowlist replaces the kept list with the one the service sent. The service also sends one
-// when it may have missed a change, so every remembered ALLOW is forgotten with it.
+// setAllowlist replaces the kept list with the one the service sent. Every such message means
+// "ask about everything again", so every remembered ALLOW is forgotten with it.
 func (sc *subjectControl) setAllowlist(m streamMessage) {
 	entries := make([]allowEntry, 0, len(m.Entries))
 	for _, e := range m.Entries {
