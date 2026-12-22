@@ -107,7 +107,10 @@ var (
 // It is a package variable rather than a parameter to keep the handlers' signatures untouched.
 var subjectCtl *subjectControl
 
-var errNoSubjectControlConnection = errors.New("not connected to subject control")
+var (
+	errNoSubjectControlConnection = errors.New("not connected to subject control")
+	errOutdatedDenial             = errors.New("the denial may be from before a change that subject control announced")
+)
 
 type allowEntry struct {
 	pattern *regexp.Regexp
@@ -131,6 +134,9 @@ type streamMessage struct {
 		Actions []string `json:"actions"`
 	} `json:"entries,omitempty"`
 	StaleIfErrorSec int `json:"stale_if_error_sec,omitempty"`
+
+	// outdated is not part of the message: it is set on an answer whose request was outdated, see asked.
+	outdated bool
 }
 
 // asked is a decision request that has not been answered yet.
@@ -138,7 +144,8 @@ type asked struct {
 	mrn, subject, action string
 	answer               chan streamMessage
 	// outdated is set when a change for the pair, or an allowlist message, arrives before the
-	// answer does: the answer may have been made before that change, so it is used once and not remembered.
+	// answer does: the answer may have been made before that change. An ALLOW is then used once
+	// and not remembered, and a DENY counts as no answer.
 	outdated bool
 }
 
@@ -224,10 +231,11 @@ func (sc *subjectControl) decide(ctx context.Context, mrn, subject, action strin
 
 // decision returns what the service answered. An error means it gave no answer, which is not a denial.
 func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action string) (string, error) {
-	// The service looks up no name longer than this, so it cannot allow one, and that is a denial
-	// without asking. Asking would also let one Agent end the connection for all of them: a
-	// subject of an Agent's choosing can be larger than the largest message the service reads.
-	if utf8.RuneCountInString(mrn) > maxNameLen || utf8.RuneCountInString(subject) > maxNameLen {
+	// The service cannot allow a name it does not look up, and that is a denial without asking.
+	// Asking would only get an error, which keeps a subscription that is held. It would also let
+	// one Agent end the connection for all of them: a subject of an Agent's choosing can be
+	// larger than the largest message the service reads.
+	if !lookedUp(mrn) || !lookedUp(subject) {
 		return decisionDeny, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, decisionTimeout)
@@ -267,6 +275,11 @@ func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action str
 		if m.Error != "" {
 			return "", errors.New(m.Error)
 		}
+		// Not acted on: a subscription dropped on it would not come back, as the recheck that the
+		// change started may have asked already and been told ALLOW.
+		if m.outdated && m.Decision != decisionAllow {
+			return "", errOutdatedDenial
+		}
 		if action == actionSubscribe && m.Decision == decisionAllow && m.TTLMs > 0 {
 			// Not sooner than recheckRetry: the Subscribe this answer lets in is not a subscription
 			// yet, and a timer that fires before it is one finds nothing to ask about.
@@ -276,6 +289,12 @@ func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action str
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
+}
+
+// lookedUp reports whether the service looks a name up at all. The rule is the service's own:
+// not empty, valid UTF-8 without a NUL, and maxNameLen characters at most.
+func lookedUp(name string) bool {
+	return name != "" && utf8.ValidString(name) && !strings.ContainsRune(name, 0) && utf8.RuneCountInString(name) <= maxNameLen
 }
 
 // ttl is how long the service said an ALLOW may be used.
@@ -301,6 +320,7 @@ func (sc *subjectControl) answered(m streamMessage) {
 		}
 		sc.allowed[[2]string{q.mrn, q.subject}] = sc.now().Add(ttl(m))
 	}
+	m.outdated = q.outdated
 	select {
 	case q.answer <- m:
 	default: // a second answer to the same request

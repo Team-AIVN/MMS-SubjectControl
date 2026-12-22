@@ -106,7 +106,8 @@ With `-subject-control https://<host>:<port>`:
 
 * A subject subscription and a subject-cast message are let through only when the service allows them. A denial, an
   error and an unreachable service all refuse the request. The Agent receives the standard MMTP `ERROR` response.
-* A subject or an Agent MRN of more than 512 characters is refused without asking: the service looks up nothing longer.
+* A subject or an Agent MRN that the service would not look up is refused without asking: one of more than 512
+  characters, or with a NUL character in it.
 * Agents that connect without authenticating cannot subscribe to subjects.
 * Directly addressed messages (to recipient MRNs) and direct-message subscriptions are not affected.
 * The edgerouter keeps one WebSocket open to the service and holds the service's allowlist of subject patterns in
@@ -139,6 +140,9 @@ Things to know:
 * Changes are pushed, so asking again is only a safety net: each subscription that is not on the allowlist is asked
   about once per `ttl_ms`, a day by default. A lost connection is dialled again after one second, then after twice as long each
   time, up to 30 seconds. While there is no connection every decision is refused; only allowlisted subjects pass.
+* The allowlist has no age limit while the connection is up. An entry that was removed without the service announcing
+  it, by a change made directly in its database or through a second instance of the service, stays in use until the
+  connection is opened again. Restart the service after such a change.
 * The Agent MRN is sent in lowercase, because the edgerouter lowercases it when the Agent connects.
 * A subscribe permission means the Agent may *be* subscribed, not only that it may subscribe. The edgerouter asks about
   an existing subject subscription again, and drops it when the service denies it:
@@ -152,7 +156,8 @@ Things to know:
   * and when an Agent resumes its session with a reconnect token.
 
   Only an explicit `DENY` drops a subscription; while the service gives no answer, existing subscriptions stay, and
-  the edgerouter asks again 30 seconds later. It does the same when a denied subscription could not be dropped.
+  the edgerouter asks again 30 seconds later. It does the same when a denied subscription could not be dropped, and
+  when a `permission` or `allowlist` message arrived before the `DENY` did, as that answer may be from before the change.
 * An Agent is not told that its subscription was dropped, as MMTP has no message for it.
 * Subscriptions made anonymously before subject control was switched on are dropped at the first check.
 * After each `allowlist` message, one decision is asked per subscription that is not on the allowlist.

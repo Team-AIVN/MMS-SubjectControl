@@ -637,7 +637,7 @@ func TestNameTheServiceWouldNotLookUpIsNotAskedAbout(t *testing.T) {
 	require.True(t, sc.allows(ctx, knownAgent, strings.Repeat("가", maxNameLen), actionSubscribe))
 	require.Len(t, fake.asked(), 1)
 
-	for _, subject := range []string{strings.Repeat("s", maxNameLen+1), strings.Repeat("s", 40<<10)} {
+	for _, subject := range []string{strings.Repeat("s", maxNameLen+1), strings.Repeat("s", 40<<10), "s\x00", "s\xff"} {
 		require.False(t, sc.allows(ctx, knownAgent, subject, actionSubscribe))
 		require.False(t, sc.allows(ctx, knownAgent, subject, actionPublish))
 		require.True(t, sc.revoked(ctx, knownAgent.Mrn, subject), "a subscription to it that is held already goes")
@@ -645,6 +645,27 @@ func TestNameTheServiceWouldNotLookUpIsNotAskedAbout(t *testing.T) {
 	require.Len(t, fake.asked(), 1, "none of them was asked about")
 	require.True(t, sc.allows(ctx, knownAgent, "s", actionPublish))
 	require.Equal(t, 1, fake.connections(), "the connection is the one that was there before")
+}
+
+// The service read DENY, and a change for the pair was announced before that answer arrived. The
+// answer may be from before the change, and what is dropped on it nothing brings back: the recheck
+// that the change starts may have asked already. So it is no answer, and the pair is asked about again.
+func TestDenialThatAChangeOvertookDropsNothing(t *testing.T) {
+	fake := newFakeSubjectControl(t) // answers DENY
+	fake.set(func(f *fakeSubjectControl) { f.changeFirst = true })
+	useSubjectControl(t, fake)
+	er, _ := heldSubscriptions(t, testSubject, testAgentMrn)
+
+	er.recheckSubscriptions(context.Background(), "", "")
+	require.Equal(t, 1, er.subscribers(testSubject))
+	require.False(t, subjectCtl.allows(context.Background(), knownAgent, testSubject, actionSubscribe), "a new Subscribe is refused all the same")
+	subjectCtl.mu.RLock()
+	require.Len(t, subjectCtl.expiry, 1, "and it is asked about again")
+	subjectCtl.mu.RUnlock()
+
+	fake.set(func(f *fakeSubjectControl) { f.changeFirst = false })
+	er.recheckSubscriptions(context.Background(), "", "")
+	require.Equal(t, 0, er.subscribers(testSubject))
 }
 
 // A service that is busy answering reads nothing, so it answers no ping either. As long as it
