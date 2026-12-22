@@ -149,7 +149,7 @@ Things to know:
   * right away when the service says that the permission changed (`permission`), and once more 30 seconds later, which
     catches a subscription that was being let in while the change was announced,
   * when the `ttl_ms` of the answer that allowed it is over, which is when its permission ends or after a day,
-    whichever comes first, but not sooner than 30 seconds after the answer, so that a Subscribe it let in is a
+    whichever comes first, but for a Subscribe not sooner than 30 seconds after the answer, so that it is a
     subscription by then,
   * every subscription after each `allowlist` message, which includes every new connection, and once more 30 seconds
     later for the same reason,

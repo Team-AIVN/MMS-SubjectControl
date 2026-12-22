@@ -157,7 +157,7 @@ type subjectControl struct {
 	// them when both are empty. It is set before run and may be nil.
 	recheck  func(ctx context.Context, mrn, subject string)
 	rechecks sync.WaitGroup // the rechecks a message started; run ends only after them
-	expiring sync.Mutex     // rechecks started by timers go one at a time, however many are due at once
+	expiring sync.Mutex     // rechecks started by a pair's timer go one at a time, however many are due at once
 
 	mu         sync.RWMutex
 	entries    []allowEntry
@@ -221,7 +221,9 @@ func (sc *subjectControl) onAllowlist(subject, action string) bool {
 
 // decide asks the service. Anything but an ALLOW answer is a refusal.
 func (sc *subjectControl) decide(ctx context.Context, mrn, subject, action string) bool {
-	decision, err := sc.decision(ctx, mrn, subject, action)
+	// A Subscribe that this lets in is not a subscription yet, and a timer that fires before it
+	// is one finds nothing to ask about. So the timer of the answer waits recheckRetry at least.
+	decision, err := sc.decision(ctx, mrn, subject, action, recheckRetry)
 	if err != nil {
 		log.Warn("Subject control decision failed, refusing:", err)
 		return false
@@ -230,7 +232,8 @@ func (sc *subjectControl) decide(ctx context.Context, mrn, subject, action strin
 }
 
 // decision returns what the service answered. An error means it gave no answer, which is not a denial.
-func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action string) (string, error) {
+// An ALLOW to subscribe sets the timer that asks about the subscription again, not sooner than soonest.
+func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action string, soonest time.Duration) (string, error) {
 	// The service cannot allow a name it does not look up, and that is a denial without asking.
 	// Asking would only get an error, which keeps a subscription that is held. It would also let
 	// one Agent end the connection for all of them: a subject of an Agent's choosing can be
@@ -281,9 +284,7 @@ func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action str
 			return "", errOutdatedDenial
 		}
 		if action == actionSubscribe && m.Decision == decisionAllow && m.TTLMs > 0 {
-			// Not sooner than recheckRetry: the Subscribe this answer lets in is not a subscription
-			// yet, and a timer that fires before it is one finds nothing to ask about.
-			sc.recheckAfter(mrn, subject, max(ttl(m), recheckRetry))
+			sc.recheckAfter(mrn, subject, max(ttl(m), soonest))
 		}
 		return m.Decision, nil
 	case <-ctx.Done():
@@ -376,37 +377,100 @@ func (sc *subjectControl) recheckAfter(mrn, subject string, after time.Duration)
 	sc.expiry[key] = timer
 }
 
-// lookAgain rechecks once more, recheckRetry after the service pushed a change. A Subscribe that
-// is being let in right then, on the allowlist or an answer from before the change, is not a
-// subscription yet, so the recheck the message starts cannot see it, and its own timer would only
-// ask when the answer's ttl_ms is over, if it has one at all.
-// Every message gets a timer of its own, which no other timer can replace or fire in place of.
-// ctx is the connection's: the next connection asks about every subscription anyway.
-// ponytail: one timer and one recheck per message. Fold those for the same pair into the last
-// one when the service pushes changes in bursts.
-func (sc *subjectControl) lookAgain(ctx context.Context, mrn, subject string) {
-	if sc.recheck == nil {
+// pushed starts the rechecks that the messages of one connection call for: of one MRN's
+// subscription to one subject, or of every subscription when both are empty.
+//
+// Each is taken twice, at once and recheckRetry later. A Subscribe that is being let in while the
+// message arrives, on the allowlist or on an answer from before the change, is not a subscription
+// yet, so the first cannot see it, and its own timer would only ask when the answer's ttl_ms is
+// over, if it has one at all.
+//
+// A burst of messages does not start as many rechecks. A new message for the same pair puts the
+// second look off, as its own first look sees what the earlier one was waiting for. And of the
+// rechecks of everything one runs at a time, with at most one more waiting for it to end.
+type pushed struct {
+	sc  *subjectControl
+	ctx context.Context // the connection's: what it started ends with it
+
+	mu    sync.Mutex
+	looks map[[2]string]*time.Timer // the second looks to come
+	all   bool                      // a recheck of everything is running
+	again bool                      // and it was asked for once more meanwhile
+}
+
+func (p *pushed) recheck(mrn, subject string) {
+	if p.sc.recheck == nil {
 		return
 	}
-	time.AfterFunc(recheckRetry, func() {
-		sc.expiring.Lock()
-		defer sc.expiring.Unlock()
-		if ctx.Err() == nil { // looked at under the lock, so that run can wait for the last one
-			sc.recheck(ctx, mrn, subject)
+	p.start(mrn, subject)
+	key := [2]string{mrn, subject}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if old := p.looks[key]; old != nil {
+		old.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(recheckRetry, func() {
+		p.mu.Lock()
+		if p.looks[key] == timer {
+			delete(p.looks, key)
+		}
+		p.mu.Unlock()
+		p.start(mrn, subject)
+	})
+	p.looks[key] = timer
+}
+
+// start runs one recheck in the background. Rechecks ask for decisions and wait for the answers,
+// which only the loop that reads the connection can deliver, so they never run in that loop.
+func (p *pushed) start(mrn, subject string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// Looked at under the lock that stop takes: once the connection is over nothing is added to
+	// what run waits for.
+	if p.ctx.Err() != nil {
+		return
+	}
+	if mrn != "" || subject != "" {
+		p.sc.rechecks.Go(func() { p.sc.recheck(p.ctx, mrn, subject) })
+		return
+	}
+	if p.all {
+		p.again = true
+		return
+	}
+	p.all = true
+	p.sc.rechecks.Go(func() {
+		for {
+			p.sc.recheck(p.ctx, "", "")
+			p.mu.Lock()
+			if !p.again {
+				p.all = false
+				p.mu.Unlock()
+				return
+			}
+			p.again = false
+			p.mu.Unlock()
 		}
 	})
+}
+
+// stop ends the second looks to come. It is called when the connection's context has ended, and
+// the next connection asks about every subscription anyway.
+func (p *pushed) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, timer := range p.looks {
+		timer.Stop()
+	}
+	p.looks = nil
 }
 
 // run keeps the connection to the service open until ctx ends.
 // ponytail: no jitter. Add it when enough Edge Routers reconnect at once to matter to the service.
 func (sc *subjectControl) run(ctx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
-	defer func() {
-		sc.rechecks.Wait()
-		// And the second look that is running, if any. One that comes later finds its connection gone.
-		sc.expiring.Lock()
-		sc.expiring.Unlock()
-	}()
+	defer sc.rechecks.Wait()
 	wait := reconnectMin
 	for {
 		if sc.serve(ctx) {
@@ -434,7 +498,11 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 	defer conn.CloseNow()
 	conn.SetReadLimit(streamReadLimit)
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	changes := &pushed{sc: sc, ctx: ctx, looks: map[[2]string]*time.Timer{}}
+	defer func() {
+		cancel()
+		changes.stop()
+	}()
 
 	sc.mu.Lock()
 	sc.conn = conn
@@ -478,19 +546,12 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 		case "allowlist":
 			sc.setAllowlist(m)
 			gotAllowlist = true
-			// Rechecks ask for decisions and wait for the answers, which only this loop can read: never run them here.
-			if sc.recheck != nil {
-				sc.rechecks.Go(func() { sc.recheck(ctx, "", "") })
-			}
-			sc.lookAgain(ctx, "", "")
+			changes.recheck("", "")
 		case "permission":
 			sc.mu.Lock()
 			sc.forget(m.MRN, m.Subject)
 			sc.mu.Unlock()
-			if sc.recheck != nil {
-				sc.rechecks.Go(func() { sc.recheck(ctx, m.MRN, m.Subject) })
-			}
-			sc.lookAgain(ctx, m.MRN, m.Subject)
+			changes.recheck(m.MRN, m.Subject)
 		case "decision":
 			sc.answered(m)
 		}
@@ -603,7 +664,7 @@ func (sc *subjectControl) revoked(ctx context.Context, mrn, subject string) bool
 	if sc.onAllowlist(subject, actionSubscribe) {
 		return false
 	}
-	decision, err := sc.decision(ctx, mrn, subject, actionSubscribe)
+	decision, err := sc.decision(ctx, mrn, subject, actionSubscribe, 0)
 	if err != nil {
 		log.Warn("Could not recheck a subscription, keeping it:", err)
 		// Nobody else will ask again, so try later. Without a connection there is no need: the next

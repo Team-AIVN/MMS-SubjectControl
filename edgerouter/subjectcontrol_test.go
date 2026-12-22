@@ -1107,6 +1107,47 @@ func TestSubscriptionLetInWhileTheAllowlistChangesIsAskedAbout(t *testing.T) {
 	require.Eventually(t, func() bool { return er.subscribers(testSubject) == 0 }, 5*time.Second, time.Millisecond)
 }
 
+// Many changes in a row, as when an administrator replaces the allowlist entry by entry, do not
+// start as many rechecks of everything, and what a pair's timer asks does not wait for them.
+func TestBurstOfChangesDoesNotPileUpRechecks(t *testing.T) {
+	const alice, bob = "urn:mrn:mcp:entity:idp1:org1:alice", "urn:mrn:mcp:entity:idp1:org1:bob"
+	er, _ := heldSubscriptions(t, testSubject, alice, bob)
+	fake := newFakeSubjectControl(t)
+	fake.set(func(f *fakeSubjectControl) { f.decision = decisionAllow })
+	var all, running atomic.Int32 // rechecks of everything: started so far, and going on now
+	var meanwhile atomic.Bool     // a pair was asked about while one of them was going on
+	subjectCtl = newSubjectControl(fake.server.URL, fake.server.Client())
+	subjectCtl.recheck = func(ctx context.Context, mrn, subject string) {
+		if mrn == "" && subject == "" {
+			all.Add(1)
+			running.Add(1)
+			defer running.Add(-1)
+			time.Sleep(150 * time.Millisecond) // as with many subscriptions to ask about
+		} else if running.Load() > 0 {
+			meanwhile.Store(true)
+		}
+		er.recheckSubscriptions(ctx, mrn, subject)
+	}
+	old := recheckRetry
+	recheckRetry = 300 * time.Millisecond
+	t.Cleanup(func() { subjectCtl, recheckRetry = nil, old })
+	fake.connect(subjectCtl)
+
+	for range 50 {
+		fake.push()
+	}
+	// Bob's timer is due while the second look after the last message is going on.
+	subjectCtl.recheckAfter(bob, testSubject, recheckRetry+50*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	fake.set(func(f *fakeSubjectControl) { f.denied = map[string]bool{alice: true} })
+
+	subscribers := func() bool { return er.subscribers(testSubject) == 1 }
+	require.Eventually(t, subscribers, 5*time.Second, time.Millisecond, "what changed during the burst is still found afterwards")
+	require.Eventually(t, meanwhile.Load, 5*time.Second, time.Millisecond, "a pair's timer does not wait for the rechecks of everything")
+	time.Sleep(recheckRetry)
+	require.LessOrEqual(t, all.Load(), int32(5), "one on connecting, one running and one waiting during the burst, and the second look")
+}
+
 // A timer must not fire before the subscription it is for exists: it would find nothing to ask
 // about, and nothing else asks when a permission simply ends.
 func TestSubscriptionIsStillThereWhenItsTimerFires(t *testing.T) {
@@ -1140,6 +1181,16 @@ func TestSubscriptionIsStillThereWhenItsTimerFires(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		require.Zero(t, timed.Load())
 		er.subscribe(t, agent, testSubject)
+		fake.set(func(f *fakeSubjectControl) { f.decision = decisionDeny })
+		require.Eventually(t, func() bool { return er.subscribers(testSubject) == 0 }, 5*time.Second, time.Millisecond)
+	})
+
+	// A subscription that is held has nothing to wait for: it is asked about when its permission ends.
+	t.Run("a held subscription whose permission is about to end", func(t *testing.T) {
+		er, fake, timed := connect(t, 20)
+		er.subscribe(t, agent, testSubject)
+		er.recheckSubscriptions(context.Background(), alice, testSubject)
+		require.Eventually(t, func() bool { return timed.Load() > 0 }, 250*time.Millisecond, time.Millisecond)
 		fake.set(func(f *fakeSubjectControl) { f.decision = decisionDeny })
 		require.Eventually(t, func() bool { return er.subscribers(testSubject) == 0 }, 5*time.Second, time.Millisecond)
 	})
