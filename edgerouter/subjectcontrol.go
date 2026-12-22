@@ -26,7 +26,9 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/log"
 	"github.com/coder/websocket"
@@ -57,11 +59,12 @@ import (
 //
 // Changes are pushed, so asking again is only a safety net. Existing subscriptions are asked about
 // again when the service says so: all of them after every allowlist message, one MRN's
-// subscription to one subject after a permission message, and
-// one when the ttl_ms of the answer that allowed it is over (at the latest when its permission
-// ends, and otherwise once per the service's upper limit, a day by default). An Agent that resumes its session with a
-// reconnect token is asked about as well. A subscription is dropped when the service says DENY;
-// a recheck that gets no answer keeps it and is tried again after recheckRetry.
+// subscription to one subject after a permission message, both at once and once more recheckRetry
+// later, and one when the ttl_ms of the answer that allowed it is over (at the latest when its
+// permission ends, and otherwise once per the service's upper limit, a day by default). An Agent
+// that resumes its session with a reconnect token is asked about as well. A subscription is dropped
+// when the service says DENY; a recheck that gets no answer, or cannot drop what was denied, keeps
+// it and is tried again after recheckRetry.
 //
 // The Agent only ever sees the standard MMTP GOOD or ERROR response.
 
@@ -80,6 +83,8 @@ const (
 	streamReadLimit = 16 << 20
 	// maxRemembered is how many ALLOW answers are kept before all of them are forgotten.
 	maxRemembered = 100_000
+	// maxNameLen is the longest MRN or subject the service looks up, in characters.
+	maxNameLen = 512
 )
 
 // Variables so that tests need not wait.
@@ -89,7 +94,12 @@ var (
 	reconnectMin = time.Second
 	// pingInterval is how often the connection is probed, so one that died silently is noticed.
 	pingInterval = 30 * time.Second
-	// recheckRetry is how soon a recheck that got no answer is tried again.
+	// pingTimeout is how long the service has to show that it is there once a ping is sent. It is
+	// longer than the five seconds the service gives one lookup, so that a service that is only
+	// slow is not taken for a dead connection.
+	pingTimeout = 10 * time.Second
+	// recheckRetry is how soon a recheck that could not finish is tried again, and how long after
+	// a pushed change the subscriptions it is about are looked at once more.
 	recheckRetry = 30 * time.Second
 )
 
@@ -149,15 +159,15 @@ type subjectControl struct {
 	validUntil time.Time     // when not live: the kept allowlist must not be used after this
 	conn       *websocket.Conn
 	nextID     uint64
-	pending    map[uint64]*asked           // decisions asked and not yet answered
-	allowed    map[[2]string]time.Time     // ALLOW answers to publish by (MRN, subject): usable until then
-	expiry     map[[2]string]*recheckTimer // per (MRN, subject): when its subscription is asked about again
+	pending    map[uint64]*asked         // decisions asked and not yet answered
+	allowed    map[[2]string]time.Time   // ALLOW answers to publish by (MRN, subject): usable until then
+	expiry     map[[2]string]*time.Timer // per (MRN, subject): asks about its subscription again
 }
 
 func newSubjectControl(baseURL string, client *http.Client) *subjectControl {
 	return &subjectControl{
 		url: strings.TrimSuffix(baseURL, "/") + "/v1/stream", client: client, now: time.Now,
-		pending: map[uint64]*asked{}, allowed: map[[2]string]time.Time{}, expiry: map[[2]string]*recheckTimer{},
+		pending: map[uint64]*asked{}, allowed: map[[2]string]time.Time{}, expiry: map[[2]string]*time.Timer{},
 	}
 }
 
@@ -214,6 +224,12 @@ func (sc *subjectControl) decide(ctx context.Context, mrn, subject, action strin
 
 // decision returns what the service answered. An error means it gave no answer, which is not a denial.
 func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action string) (string, error) {
+	// The service looks up no name longer than this, so it cannot allow one, and that is a denial
+	// without asking. Asking would also let one Agent end the connection for all of them: a
+	// subject of an Agent's choosing can be larger than the largest message the service reads.
+	if utf8.RuneCountInString(mrn) > maxNameLen || utf8.RuneCountInString(subject) > maxNameLen {
+		return decisionDeny, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, decisionTimeout)
 	defer cancel()
 
@@ -252,7 +268,9 @@ func (sc *subjectControl) decision(ctx context.Context, mrn, subject, action str
 			return "", errors.New(m.Error)
 		}
 		if action == actionSubscribe && m.Decision == decisionAllow && m.TTLMs > 0 {
-			sc.recheckAfter(mrn, subject, ttl(m))
+			// Not sooner than recheckRetry: the Subscribe this answer lets in is not a subscription
+			// yet, and a timer that fires before it is one finds nothing to ask about.
+			sc.recheckAfter(mrn, subject, max(ttl(m), recheckRetry))
 		}
 		return m.Decision, nil
 	case <-ctx.Done():
@@ -307,25 +325,23 @@ func (sc *subjectControl) forget(mrn, subject string) {
 
 // recheckAfter asks about the MRN's subscription to the subject again later: when the ttl_ms of
 // the answer that allowed it is over, which is at the latest when its permission ends, as the
-// service sends no message for that, or after a recheck that got no answer.
-// There is one timer per pair, and it removes itself when it fires. Of two calls the one that is
-// due sooner wins: asking early costs one request, and its answer sets the next timer. If the
-// subscription is gone by then nothing happens.
+// service sends no message for that, or after a recheck that could not finish.
+// There is one timer per pair, and it removes itself when it fires. A call replaces the timer
+// that is there: an answer is newer than whatever set it, and a recheck that could not finish
+// puts off a look that was due sooner by recheckRetry at most. So a timer never stands in for a
+// later one, and none is used up before the subscription it is for exists. If the subscription
+// is gone when it fires nothing happens.
 // ponytail: a timer outlives an unsubscribe and stays until its permission ends. Stop it on
 // unsubscribe and disconnect when long permissions for many pairs make the map large.
 func (sc *subjectControl) recheckAfter(mrn, subject string, after time.Duration) {
 	key := [2]string{mrn, subject}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	at := time.Now().Add(after)
 	if old := sc.expiry[key]; old != nil {
-		if !old.at.After(at) {
-			return
-		}
-		old.timer.Stop()
+		old.Stop()
 	}
-	timer := &recheckTimer{at: at}
-	timer.timer = time.AfterFunc(after, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(after, func() {
 		sc.mu.Lock()
 		if sc.expiry[key] == timer {
 			delete(sc.expiry, key)
@@ -340,17 +356,37 @@ func (sc *subjectControl) recheckAfter(mrn, subject string, after time.Duration)
 	sc.expiry[key] = timer
 }
 
-// recheckTimer is a pending recheck and when it is due.
-type recheckTimer struct {
-	timer *time.Timer
-	at    time.Time
+// lookAgain rechecks once more, recheckRetry after the service pushed a change. A Subscribe that
+// is being let in right then, on the allowlist or an answer from before the change, is not a
+// subscription yet, so the recheck the message starts cannot see it, and its own timer would only
+// ask when the answer's ttl_ms is over, if it has one at all.
+// Every message gets a timer of its own, which no other timer can replace or fire in place of.
+// ctx is the connection's: the next connection asks about every subscription anyway.
+// ponytail: one timer and one recheck per message. Fold those for the same pair into the last
+// one when the service pushes changes in bursts.
+func (sc *subjectControl) lookAgain(ctx context.Context, mrn, subject string) {
+	if sc.recheck == nil {
+		return
+	}
+	time.AfterFunc(recheckRetry, func() {
+		sc.expiring.Lock()
+		defer sc.expiring.Unlock()
+		if ctx.Err() == nil { // looked at under the lock, so that run can wait for the last one
+			sc.recheck(ctx, mrn, subject)
+		}
+	})
 }
 
 // run keeps the connection to the service open until ctx ends.
 // ponytail: no jitter. Add it when enough Edge Routers reconnect at once to matter to the service.
 func (sc *subjectControl) run(ctx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
-	defer sc.rechecks.Wait()
+	defer func() {
+		sc.rechecks.Wait()
+		// And the second look that is running, if any. One that comes later finds its connection gone.
+		sc.expiring.Lock()
+		sc.expiring.Unlock()
+	}()
 	wait := reconnectMin
 	for {
 		if sc.serve(ctx) {
@@ -385,6 +421,7 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 	sc.mu.Unlock()
 	defer sc.disconnected()
 
+	var heard atomic.Uint64 // messages read from the service
 	go func() {
 		ticker := time.NewTicker(pingInterval)
 		defer ticker.Stop()
@@ -393,10 +430,13 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				pingCtx, pinged := context.WithTimeout(ctx, decisionTimeout)
+				before := heard.Load()
+				pingCtx, pinged := context.WithTimeout(ctx, pingTimeout)
 				err := conn.Ping(pingCtx)
 				pinged()
-				if err != nil {
+				// A service that is busy answering decisions reads nothing meanwhile, pings included,
+				// so a message from it shows that it is there just as well as a pong does.
+				if err != nil && heard.Load() == before {
 					conn.CloseNow() // ends the read below
 					return
 				}
@@ -413,6 +453,7 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 			}
 			return gotAllowlist
 		}
+		heard.Add(1)
 		switch m.Type {
 		case "allowlist":
 			sc.setAllowlist(m)
@@ -421,6 +462,7 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 			if sc.recheck != nil {
 				sc.rechecks.Go(func() { sc.recheck(ctx, "", "") })
 			}
+			sc.lookAgain(ctx, "", "")
 		case "permission":
 			sc.mu.Lock()
 			sc.forget(m.MRN, m.Subject)
@@ -428,10 +470,7 @@ func (sc *subjectControl) serve(ctx context.Context) bool {
 			if sc.recheck != nil {
 				sc.rechecks.Go(func() { sc.recheck(ctx, m.MRN, m.Subject) })
 			}
-			// And once more a little later. A Subscribe that is being let in right now on an answer
-			// from before this change is not a subscription yet, so the recheck above cannot see it,
-			// and its own timer would only ask when the answer's ttl_ms is over.
-			sc.recheckAfter(m.MRN, m.Subject, recheckRetry)
+			sc.lookAgain(ctx, m.MRN, m.Subject)
 		case "decision":
 			sc.answered(m)
 		}
@@ -521,8 +560,10 @@ func (er *EdgeRouter) recheckSubscriptions(ctx context.Context, mrn, subject str
 		if !sc.revoked(ctx, s.agent.Mrn, s.subject) {
 			continue
 		}
-		if err := dropSubscription(ctx, er.store, er.subMu, er.subscriptions, er.outgoingChannel, s.agent, s.subject); err != nil {
-			log.Error("Could not drop a subscription that is no longer allowed:", err)
+		// The service said DENY, so the subscription goes even if the connection that asked is lost meanwhile.
+		if err := dropSubscription(context.WithoutCancel(ctx), er.store, er.subMu, er.subscriptions, er.outgoingChannel, s.agent, s.subject); err != nil {
+			log.Error("Could not drop a subscription that is no longer allowed, trying again:", err)
+			sc.recheckAfter(s.agent.Mrn, s.subject, recheckRetry)
 			continue
 		}
 		dropped++
@@ -572,8 +613,9 @@ func dropRevokedSubscriptions(ctx context.Context, store persistence.Store, subM
 		if !sc.revoked(ctx, agent.Mrn, subject) {
 			continue
 		}
-		if err = dropSubscription(ctx, store, subMu, subs, outgoingChannel, agent, subject); err != nil {
-			log.Error("Could not drop a subscription that is no longer allowed:", err)
+		if err = dropSubscription(context.WithoutCancel(ctx), store, subMu, subs, outgoingChannel, agent, subject); err != nil {
+			log.Error("Could not drop a subscription that is no longer allowed, trying again:", err)
+			sc.recheckAfter(agent.Mrn, subject, recheckRetry)
 		}
 	}
 }

@@ -65,6 +65,8 @@ type fakeSubjectControl struct {
 	allowlist string // the entries, as JSON
 	stale     int    // stale_if_error_sec
 	refuse    bool   // new connections are turned away, as if the service were down
+	deaf      bool   // connections are accepted and written to, but nothing is read from them, pings included
+	accepted  int    // connections accepted so far
 
 	conns  map[*websocket.Conn]bool
 	server *httptest.Server
@@ -87,9 +89,13 @@ func newFakeSubjectControl(t *testing.T) *fakeSubjectControl {
 		defer c.CloseNow()
 		f.mu.Lock()
 		f.conns[c] = true
+		f.accepted++
 		f.mu.Unlock()
 		defer f.set(func(f *fakeSubjectControl) { delete(f.conns, c) })
 		f.push()
+		for deaf := true; deaf; time.Sleep(time.Millisecond) {
+			f.set(func(f *fakeSubjectControl) { deaf = f.deaf && !f.refuse })
+		}
 		for {
 			var req streamMessage
 			if err = wsjson.Read(context.Background(), c, &req); err != nil {
@@ -159,6 +165,11 @@ func (f *fakeSubjectControl) down() {
 }
 
 func (f *fakeSubjectControl) up() { f.set(func(f *fakeSubjectControl) { f.refuse = false }) }
+
+func (f *fakeSubjectControl) connections() (n int) {
+	f.set(func(f *fakeSubjectControl) { n = f.accepted })
+	return n
+}
 
 func (f *fakeSubjectControl) asked() []string {
 	f.mu.Lock()
@@ -396,10 +407,12 @@ func TestAllowlistFollowsTheConnection(t *testing.T) {
 	fake.connect(sc)
 	require.True(t, sc.onAllowlist("open", actionSubscribe))
 	require.Equal(t, [2]string{}, <-rechecks, "a new connection asks about every subscription again")
+	require.Equal(t, [2]string{}, <-rechecks, "and once more a little later, for a Subscribe that was being let in meanwhile")
 
-	// A changed list replaces the kept one, and again every subscription is asked about.
+	// A changed list replaces the kept one, and again every subscription is asked about, twice.
 	fake.set(func(f *fakeSubjectControl) { f.allowlist = `[{"pattern":"other","actions":["PUB"]}]` })
 	fake.push()
+	require.Equal(t, [2]string{}, <-rechecks)
 	require.Equal(t, [2]string{}, <-rechecks)
 	require.False(t, sc.onAllowlist("open", actionSubscribe))
 	require.True(t, sc.onAllowlist("other", actionPublish))
@@ -611,6 +624,87 @@ func (a *authenticatedAgent) forwarded() *mmtp.MmtpMessage {
 	}
 }
 
+// A subject is of the Agent's choosing. One the service would not look up is refused without
+// asking: sent as it is, it could be larger than the largest message the service reads, which ends
+// the connection and with it every other Agent's decisions.
+func TestNameTheServiceWouldNotLookUpIsNotAskedAbout(t *testing.T) {
+	fake := newFakeSubjectControl(t)
+	fake.set(func(f *fakeSubjectControl) { f.decision = decisionAllow })
+	sc := fake.control()
+	ctx := context.Background()
+
+	// The limit counts characters, as the service does.
+	require.True(t, sc.allows(ctx, knownAgent, strings.Repeat("가", maxNameLen), actionSubscribe))
+	require.Len(t, fake.asked(), 1)
+
+	for _, subject := range []string{strings.Repeat("s", maxNameLen+1), strings.Repeat("s", 40<<10)} {
+		require.False(t, sc.allows(ctx, knownAgent, subject, actionSubscribe))
+		require.False(t, sc.allows(ctx, knownAgent, subject, actionPublish))
+		require.True(t, sc.revoked(ctx, knownAgent.Mrn, subject), "a subscription to it that is held already goes")
+	}
+	require.Len(t, fake.asked(), 1, "none of them was asked about")
+	require.True(t, sc.allows(ctx, knownAgent, "s", actionPublish))
+	require.Equal(t, 1, fake.connections(), "the connection is the one that was there before")
+}
+
+// A service that is busy answering reads nothing, so it answers no ping either. As long as it
+// sends anything it is there. One that sends nothing at all is given up on.
+func TestBusyServiceIsNotTakenForADeadConnection(t *testing.T) {
+	old := pingTimeout
+	pingTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { pingTimeout = old })
+	fake := newFakeSubjectControl(t)
+	fake.set(func(f *fakeSubjectControl) { f.deaf = true })
+	sc := fake.control()
+
+	for start := time.Now(); time.Since(start) < 5*pingTimeout; time.Sleep(5 * time.Millisecond) {
+		fake.changed("urn:mrn:a", "s")
+	}
+	require.True(t, sc.connected())
+	require.Equal(t, 1, fake.connections(), "several pings went unanswered, and the connection was kept")
+
+	require.Eventually(t, func() bool { return fake.connections() > 1 }, 5*time.Second, time.Millisecond,
+		"nothing is heard any more: the connection is closed and dialled again")
+}
+
+// failingUnsubscribe is a store that cannot unsubscribe the first few times it is asked to.
+type failingUnsubscribe struct {
+	persistence.Store
+	failures atomic.Int32
+}
+
+func (s *failingUnsubscribe) Unsubscribe(ctx context.Context, id, subject string) error {
+	if s.failures.Add(-1) >= 0 {
+		return errors.New("the store is busy")
+	}
+	return s.Store.Unsubscribe(ctx, id, subject)
+}
+
+// The service says DENY and the store cannot drop the subscription just then. It is not left for
+// the next message from the service, which may never come: the Edge Router tries again by itself.
+func TestDeniedSubscriptionThatCouldNotBeDroppedIsTriedAgain(t *testing.T) {
+	const alice = "urn:mrn:mcp:entity:idp1:org1:alice"
+	er, _ := heldSubscriptions(t, testSubject, alice)
+	store := &failingUnsubscribe{Store: er.store}
+	store.failures.Store(1)
+	er.store = store
+	fake := newFakeSubjectControl(t) // answers DENY
+	subjectCtl = newSubjectControl(fake.server.URL, fake.server.Client())
+	// Only what is asked about one pair: not the rechecks of everything that a connection starts.
+	subjectCtl.recheck = func(ctx context.Context, mrn, subject string) {
+		if mrn != "" {
+			er.recheckSubscriptions(ctx, mrn, subject)
+		}
+	}
+	t.Cleanup(func() { subjectCtl = nil })
+	fake.connect(subjectCtl)
+
+	er.recheckSubscriptions(context.Background(), alice, testSubject)
+	require.Equal(t, 1, er.subscribers(testSubject), "the store could not drop it")
+	require.Eventually(t, func() bool { return er.subscribers(testSubject) == 0 }, 5*time.Second, time.Millisecond)
+	requireUpstreamUnsubscribe(t, er, testSubject)
+}
+
 func useSubjectControl(t *testing.T, fake *fakeSubjectControl) {
 	t.Helper()
 	subjectCtl = fake.control()
@@ -772,7 +866,8 @@ func requireUpstreamUnsubscribe(t *testing.T, er *EdgeRouter, subject string) {
 	case msg := <-er.outgoingChannel:
 		require.Equal(t, mmtp.ProtocolMessageType_UNSUBSCRIBE_MESSAGE, msg.GetProtocolMessage().GetProtocolMsgType())
 		require.Equal(t, subject, msg.GetProtocolMessage().GetUnsubscribeMessage().GetSubject())
-	default:
+	// The subscriber is gone a moment before the message is sent, and that is what callers wait for.
+	case <-time.After(5 * time.Second):
 		t.Fatal("the Edge Router did not unsubscribe at the Router")
 	}
 }
@@ -886,14 +981,14 @@ func TestPushedChangesEndSubscriptions(t *testing.T) {
 	subscribers := func(n int) func() bool { return func() bool { return er.subscribers(testSubject) == n } }
 
 	asked := func(n int) func() bool { return func() bool { return len(fake.asked()) == n } }
-	require.Eventually(t, asked(2), 5*time.Second, time.Millisecond, "the new connection asks about both")
+	require.Eventually(t, asked(4), 5*time.Second, time.Millisecond, "the new connection asks about both, at once and once more a little later")
 
 	// Alice's permission is revoked. A change of someone else's permission, or of hers on another subject, is not hers.
 	fake.set(func(f *fakeSubjectControl) { f.denied = map[string]bool{alice: true} })
 	fake.changed("urn:mrn:mcp:entity:idp1:org1:carol", testSubject)
 	fake.changed(alice, "another subject")
 	fake.changed(bob, testSubject)
-	require.Eventually(t, asked(3), 5*time.Second, time.Millisecond, "only Bob's change is asked about")
+	require.Eventually(t, asked(6), 5*time.Second, time.Millisecond, "only Bob's change is asked about, at once and once more a little later")
 	require.Equal(t, 2, er.subscribers(testSubject))
 	fake.changed(alice, testSubject)
 	require.Eventually(t, subscribers(1), 5*time.Second, time.Millisecond)
@@ -906,7 +1001,8 @@ func TestPushedChangesEndSubscriptions(t *testing.T) {
 	fake.set(func(f *fakeSubjectControl) { f.ttlMs = 50 })
 	require.True(t, subjectCtl.allows(context.Background(), bobAgent, testSubject, actionSubscribe))
 	fake.set(func(f *fakeSubjectControl) { f.decisionError, f.ttlMs = "cannot check the permission right now", 0 })
-	require.Eventually(t, asked(6), 5*time.Second, time.Millisecond, "asked when the permission ran out, and again after no answer")
+	// Seven so far with the one about Alice, and this Subscribe is the eighth.
+	require.Eventually(t, asked(10), 5*time.Second, time.Millisecond, "asked when the permission ran out, and again after no answer")
 	require.Equal(t, 1, er.subscribers(testSubject), "no answer keeps the subscription")
 	fake.set(func(f *fakeSubjectControl) { f.decisionError, f.denied[bob] = "", true })
 	require.Eventually(t, subscribers(0), 5*time.Second, time.Millisecond)
@@ -934,16 +1030,111 @@ func TestSubscriptionLetInDuringAChangeIsAskedAboutAgain(t *testing.T) {
 	agent.ID, agent.Mrn = agent.agentUuid, alice
 	require.True(t, subjectCtl.allows(context.Background(), agent, testSubject, actionSubscribe))
 	fake.set(func(f *fakeSubjectControl) { f.changeFirst, f.denied = false, map[string]bool{alice: true} })
-	require.NoError(t, er.store.UpsertSession(context.Background(), persistence.Session{ID: agent.ID, Kind: persistence.SessionKindAgent, MRN: alice}, uuid.NewString()))
-	require.NoError(t, er.store.Subscribe(context.Background(), agent.ID, testSubject))
-	er.subMu.Lock()
-	sub := NewSubscription(testSubject)
-	er.subscriptions[testSubject] = sub
-	sub.AddSubscriber(agent)
-	er.subMu.Unlock()
+	er.subscribe(t, agent, testSubject)
 	require.Equal(t, 1, er.subscribers(testSubject))
 
 	require.Eventually(t, func() bool { return er.subscribers(testSubject) == 0 }, 5*time.Second, time.Millisecond)
+}
+
+// subscribe makes the Agent a subscriber of the subject, as the Edge Router does once a Subscribe is let in.
+func (er *EdgeRouter) subscribe(t *testing.T, agent *Agent, subject string) {
+	t.Helper()
+	require.NoError(t, er.store.UpsertSession(context.Background(), persistence.Session{ID: agent.ID, Kind: persistence.SessionKindAgent, MRN: agent.Mrn}, uuid.NewString()))
+	require.NoError(t, er.store.Subscribe(context.Background(), agent.ID, subject))
+	er.subMu.Lock()
+	defer er.subMu.Unlock()
+	sub := er.subscriptions[subject]
+	if sub == nil {
+		sub = NewSubscription(subject)
+		er.subscriptions[subject] = sub
+	}
+	sub.AddSubscriber(agent)
+}
+
+// The same with the allowlist: a Subscribe passes on an entry, and the list that no longer has the
+// entry arrives before the subscription exists. Nothing was asked, so no answer set a timer, and
+// the recheck the new list starts finds nothing. The second look after it does.
+func TestSubscriptionLetInWhileTheAllowlistChangesIsAskedAbout(t *testing.T) {
+	const alice = "urn:mrn:mcp:entity:idp1:org1:alice"
+	er, _ := heldSubscriptions(t, testSubject)
+	fake := newFakeSubjectControl(t) // answers DENY
+	fake.set(func(f *fakeSubjectControl) {
+		f.allowlist = `[{"pattern":"urn:mrn:mcp:service:idp1:org1:.*","actions":["SUB"]}]`
+	})
+	var rechecked atomic.Int32
+	subjectCtl = newSubjectControl(fake.server.URL, fake.server.Client())
+	subjectCtl.recheck = func(ctx context.Context, mrn, subject string) {
+		er.recheckSubscriptions(ctx, mrn, subject)
+		rechecked.Add(1)
+	}
+	// Long enough for the lines below to make the subscription before the Edge Router looks again.
+	old := recheckRetry
+	recheckRetry = 500 * time.Millisecond
+	t.Cleanup(func() { subjectCtl, recheckRetry = nil, old })
+	fake.connect(subjectCtl)
+
+	agent := &Agent{agentUuid: uuid.NewString(), authenticated: true}
+	agent.ID, agent.Mrn = agent.agentUuid, alice
+	require.True(t, subjectCtl.allows(context.Background(), agent, testSubject, actionSubscribe))
+	fake.set(func(f *fakeSubjectControl) { f.allowlist = `[]` })
+	fake.push()
+	require.Eventually(t, func() bool { return rechecked.Load() >= 2 }, 5*time.Second, time.Millisecond,
+		"the rechecks that the two lists started are over, and found nothing")
+	er.subscribe(t, agent, testSubject)
+	require.Empty(t, fake.asked())
+
+	require.Eventually(t, func() bool { return er.subscribers(testSubject) == 0 }, 5*time.Second, time.Millisecond)
+}
+
+// A timer must not fire before the subscription it is for exists: it would find nothing to ask
+// about, and nothing else asks when a permission simply ends.
+func TestSubscriptionIsStillThereWhenItsTimerFires(t *testing.T) {
+	const alice = "urn:mrn:mcp:entity:idp1:org1:alice"
+	agent := &Agent{agentUuid: uuid.NewString(), authenticated: true}
+	agent.ID, agent.Mrn = agent.agentUuid, alice
+	old := recheckRetry
+	recheckRetry = 500 * time.Millisecond
+	t.Cleanup(func() { subjectCtl, recheckRetry = nil, old })
+
+	connect := func(t *testing.T, ttlMs int64) (*EdgeRouter, *fakeSubjectControl, *atomic.Int32) {
+		er, _ := heldSubscriptions(t, testSubject)
+		fake := newFakeSubjectControl(t)
+		fake.set(func(f *fakeSubjectControl) { f.decision, f.ttlMs = decisionAllow, ttlMs })
+		var timed atomic.Int32 // rechecks of the pair, which only its timer starts here
+		subjectCtl = newSubjectControl(fake.server.URL, fake.server.Client())
+		subjectCtl.recheck = func(ctx context.Context, mrn, subject string) {
+			if mrn != "" {
+				timed.Add(1)
+				er.recheckSubscriptions(ctx, mrn, subject)
+			}
+		}
+		fake.connect(subjectCtl)
+		return er, fake, &timed
+	}
+
+	// The permission ends a moment after the answer: the timer waits for the Subscribe to become a subscription.
+	t.Run("a permission about to end", func(t *testing.T) {
+		er, fake, timed := connect(t, 1)
+		require.True(t, subjectCtl.allows(context.Background(), agent, testSubject, actionSubscribe))
+		time.Sleep(50 * time.Millisecond)
+		require.Zero(t, timed.Load())
+		er.subscribe(t, agent, testSubject)
+		fake.set(func(f *fakeSubjectControl) { f.decision = decisionDeny })
+		require.Eventually(t, func() bool { return er.subscribers(testSubject) == 0 }, 5*time.Second, time.Millisecond)
+	})
+
+	// A timer is left from a subscription that has ended and is due any moment. The answer to a new
+	// Subscribe sets the timer anew, so the old one does not fire in its place.
+	t.Run("a timer left by an earlier subscription", func(t *testing.T) {
+		_, _, timed := connect(t, 3_600_000)
+		subjectCtl.recheckAfter(alice, testSubject, 20*time.Millisecond)
+		require.True(t, subjectCtl.allows(context.Background(), agent, testSubject, actionSubscribe))
+		time.Sleep(100 * time.Millisecond)
+		require.Zero(t, timed.Load())
+		subjectCtl.mu.RLock()
+		defer subjectCtl.mu.RUnlock()
+		require.Len(t, subjectCtl.expiry, 1, "the timer of the new answer is waiting")
+	})
 }
 
 // A revoked permission ends a real subscription: the Agent subscribed over a connection, and after
